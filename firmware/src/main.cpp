@@ -1,0 +1,736 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
+#include <mbedtls/base64.h>
+#include <driver/rtc_io.h>
+#include <heltec-eink-modules.h>
+
+static constexpr uint32_t WDT_TIMEOUT_SEC = 60; // Hardware watchdog auto-reset on any hang
+
+// Heltec Vision Master E290 pins
+#define PIN_USER_BTN   21   // C / USER button on VME290 (active LOW, RTC GPIO)
+#define PIN_PRG_BTN    0    // P / BOOT button on VME290 (active LOW, RTC GPIO)
+#define PIN_ADC_CTRL   46   // Battery voltage divider enable (active HIGH on VME290)
+#define PIN_VBAT_ADC   7    // Battery ADC input
+
+static constexpr uint16_t DISP_W = 296;
+static constexpr uint16_t DISP_H = 128;
+static constexpr size_t   FRAME_SIZE = (DISP_W / 8) * DISP_H; // 4736 bytes
+
+static const char* DEFAULT_SERVER_URL = "http://your-mac.local:8790";
+static const char* AP_SSID            = "AGY-E290-Setup";
+
+EInkDisplay_VisionMasterE290 display;
+Preferences prefs;
+WebServer server(80);
+
+uint8_t frameBuf[FRAME_SIZE];
+
+RTC_DATA_ATTR char lastHash[24] = "";
+RTC_DATA_ATTR char lastServerIp[20] = "";
+RTC_DATA_ATTR uint8_t failCount = 0;
+
+struct Config {
+  String ssid;
+  String pass;
+  String serverUrl;
+  String ssid2;
+  String pass2;
+  String serverUrl2;
+  uint32_t sleepSec;
+  bool stayAwake;
+} cfg;
+
+String activeServerUrl;
+
+// ---- Helpers ----
+
+void loadConfig() {
+  prefs.begin("e290cfg", true);
+  cfg.ssid       = prefs.getString("ssid", "");
+  cfg.pass       = prefs.getString("pass", "");
+  cfg.serverUrl  = prefs.getString("url", DEFAULT_SERVER_URL);
+  cfg.ssid2      = prefs.getString("ssid2", "");
+  cfg.pass2      = prefs.getString("pass2", "");
+  cfg.serverUrl2 = prefs.getString("url2", DEFAULT_SERVER_URL);
+  cfg.sleepSec   = prefs.getUInt("sleep", 300);
+  cfg.stayAwake  = prefs.getBool("awake_v2", true); // Always-On USB desktop mode by default!
+  prefs.end();
+  if (cfg.serverUrl.isEmpty()) cfg.serverUrl = DEFAULT_SERVER_URL;
+  if (cfg.serverUrl2.isEmpty()) cfg.serverUrl2 = cfg.serverUrl;
+  activeServerUrl = cfg.serverUrl;
+}
+
+void saveConfig(const String& ssid, const String& pass, const String& url,
+                const String& ssid2, const String& pass2, const String& url2,
+                uint32_t sleepSec, bool stayAwake) {
+  prefs.begin("e290cfg", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.putString("url", url);
+  prefs.putString("ssid2", ssid2);
+  prefs.putString("pass2", pass2);
+  prefs.putString("url2", url2);
+  prefs.putUInt("sleep", sleepSec);
+  prefs.putBool("awake", stayAwake);
+  prefs.putBool("awake_v2", stayAwake);
+  prefs.end();
+}
+
+int readBatteryMv() {
+  pinMode(PIN_ADC_CTRL, OUTPUT);
+  digitalWrite(PIN_ADC_CTRL, HIGH);
+  delay(15);
+  analogReadResolution(12);
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; i++) {
+    sum += analogReadMilliVolts(PIN_VBAT_ADC);
+    delay(2);
+  }
+  digitalWrite(PIN_ADC_CTRL, LOW);
+  // Vision Master E290 voltage divider ratio ~4.9 (390k / 100k)
+  int mv = (int)((sum / 8.0f) * 4.9f);
+  return mv;
+}
+
+int mvToPercent(int mv) {
+  if (mv < 2500 || mv > 4500) return -1; // No battery / invalid reading
+  if (mv >= 4180) return 100;
+  if (mv <= 3300) return 0;
+  return (int)(((mv - 3300) * 100) / (4180 - 3300));
+}
+
+void showStatusScreen(const char* title, const String& l1, const String& l2, const String& l3, const String& l4 = "") {
+  Platform::VExtOn();
+  display.landscape();
+  display.setBackgroundColor(WHITE);
+  display.clearMemory();
+
+  display.fillRect(0, 0, DISP_W, 24, BLACK);
+  display.setTextColor(WHITE);
+  display.setTextSize(1);
+  display.setCursor(8, 8);
+  display.print(title);
+
+  display.setTextColor(BLACK);
+  display.setCursor(8, 34);
+  display.print(l1);
+  display.setCursor(8, 54);
+  display.print(l2);
+  display.setCursor(8, 74);
+  display.print(l3);
+  if (!l4.isEmpty()) {
+    display.setCursor(8, 96);
+    display.print(l4);
+  }
+  display.update();
+}
+
+void renderFrameBuffer() {
+  esp_task_wdt_reset();
+  Platform::VExtOn();
+  display.landscape();
+  display.setBackgroundColor(WHITE);
+  display.clearMemory();
+  display.drawBitmap(0, 0, frameBuf, DISP_W, DISP_H, BLACK);
+  display.update();
+  Platform::VExtOff(); // Always power down E-Ink charge pump between refreshes!
+  esp_task_wdt_reset();
+}
+
+void goDeepSleep(uint32_t seconds) {
+  Serial.printf("[E290] Entering deep sleep for %lu s (0 = button wake only)\n", (unsigned long)seconds);
+  Serial.flush();
+  delay(250);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  Platform::VExtOff();
+
+  // Keep RTC peripherals powered so internal pull-ups stay active during deep sleep!
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  rtc_gpio_init(GPIO_NUM_21);
+  rtc_gpio_set_direction(GPIO_NUM_21, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(GPIO_NUM_21);
+  rtc_gpio_pulldown_dis(GPIO_NUM_21);
+  rtc_gpio_init(GPIO_NUM_0);
+  rtc_gpio_set_direction(GPIO_NUM_0, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(GPIO_NUM_0);
+  rtc_gpio_pulldown_dis(GPIO_NUM_0);
+  const uint64_t wakeMask = (1ULL << PIN_USER_BTN) | (1ULL << PIN_PRG_BTN);
+  esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+
+  if (seconds > 0) {
+    esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+  }
+  esp_deep_sleep_start();
+}
+
+// ---- Embedded Setup + Offline Badge Web UI ----
+
+static const char SETUP_HTML[] PROGMEM = R"rawliteral(
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AGY-E290 设置与离线铭牌</title>
+<style>
+body{margin:0;padding:16px;font-family:-apple-system,sans-serif;background:#111;color:#eee;}
+.card{background:#1b1e24;border:1px solid #2c313c;border-radius:12px;padding:16px;margin-bottom:14px;max-width:520px;margin-left:auto;margin-right:auto;}
+h2{margin:0 0 10px;font-size:16px;}
+label{display:block;font-size:12px;color:#9aa3b2;margin:8px 0 4px;}
+input,select,textarea{width:100%;box-sizing:border-box;background:#0c0e12;color:#eee;border:1px solid #333;border-radius:8px;padding:8px;font-size:14px;}
+button{margin-top:10px;background:#5ea1ff;color:#08101c;border:none;border-radius:8px;padding:10px 14px;font-weight:700;width:100%;font-size:14px;}
+canvas{width:100%;max-width:296px;border:1px solid #666;background:#fff;display:block;margin:8px auto;image-rendering:pixelated;}
+.tip{font-size:12px;color:#9aa3b2;margin-top:6px;}
+</style></head><body>
+
+<div class="card">
+  <h2>1. 连接家里 / 公司双 Wi-Fi & Antigravity 服务</h2>
+  <form method="POST" action="/save">
+    <label>Wi-Fi 1（家里，2.4GHz）</label>
+    <input name="ssid" value="__SSID__" required>
+    <label>Wi-Fi 1 密码</label>
+    <input name="pass" type="password" value="__PASS__">
+    <label>Wi-Fi 1 服务端地址（填 http://your-mac.local:8790 可自动发现 IP）</label>
+    <input name="url" value="__URL__" required>
+    <hr style="border:none;border-top:1px solid #2c313c;margin:12px 0">
+    <label>Wi-Fi 2（公司 / 手机热点，可选）</label>
+    <input name="ssid2" value="__SSID2__" placeholder="留空则仅用 Wi-Fi 1">
+    <label>Wi-Fi 2 密码</label>
+    <input name="pass2" type="password" value="__PASS2__">
+    <label>Wi-Fi 2 服务端地址（推荐 http://your-mac.local:8790）</label>
+    <input name="url2" value="__URL2__" placeholder="http://your-mac.local:8790">
+    <hr style="border:none;border-top:1px solid #2c313c;margin:12px 0">
+    <label>唤醒刷新间隔（秒，建议 180~600）</label>
+    <input name="sleep" type="number" value="__SLEEP__">
+    <label>运行模式</label>
+    <select name="awake">
+      <option value="0" __SEL0__>省电深睡拉图（推荐，电池无线）</option>
+      <option value="1" __SEL1__>常驻监听秒刷（适合插 USB 供电）</option>
+    </select>
+    <button type="submit">保存并重启连接</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>2. 离线铭牌 / 露营应急卡 / 挪车牌（0 耗电定格）</h2>
+  <label>大标题</label>
+  <input id="t" value="临时停车 · 请联系挪车">
+  <label>正文（最多 3 行，支持任意中文）</label>
+  <textarea id="b" rows="3">138-0000-0000
+马上过来，抱歉打扰！</textarea>
+  <label>或者选一张本地图片（可选，覆盖文字）</label>
+  <input id="img" type="file" accept="image/*">
+  <canvas id="cv" width="296" height="128"></canvas>
+  <button type="button" onclick="sendOffline()">推送到墨水屏并休眠定格</button>
+  <div class="tip" id="st">修改文字即时预览，推送后自动 0 耗电定格；按机身 User 键唤醒。</div>
+</div>
+
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+let loadedImg=null;
+function drawPreview(){
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,296,128);
+  if(loadedImg){
+    const s=Math.max(296/loadedImg.width, 128/loadedImg.height);
+    const w=loadedImg.width*s, h=loadedImg.height*s;
+    ctx.drawImage(loadedImg, (296-w)/2, (128-h)/2, w, h);
+    return;
+  }
+  ctx.strokeStyle='#000'; ctx.lineWidth=2; ctx.strokeRect(3,3,290,122);
+  ctx.fillStyle='#000'; ctx.textAlign='center';
+  ctx.font='bold 20px -apple-system,"PingFang SC",sans-serif';
+  ctx.fillText(document.getElementById('t').value, 148, 34);
+  ctx.beginPath(); ctx.moveTo(16,46); ctx.lineTo(280,46); ctx.stroke();
+  ctx.font='15px -apple-system,"PingFang SC",sans-serif';
+  const lines=document.getElementById('b').value.split('\n');
+  lines.slice(0,3).forEach((ln,i)=>ctx.fillText(ln, 148, 70+i*22));
+}
+document.getElementById('t').oninput=()=>{loadedImg=null;drawPreview();};
+document.getElementById('b').oninput=()=>{loadedImg=null;drawPreview();};
+document.getElementById('img').onchange=(e)=>{
+  const f=e.target.files[0]; if(!f) return;
+  const im=new Image();
+  im.onload=()=>{loadedImg=im;drawPreview();};
+  im.src=URL.createObjectURL(f);
+};
+drawPreview();
+
+async function sendOffline(){
+  const imgData=ctx.getImageData(0,0,296,128).data;
+  // Floyd-Steinberg dithering to 1-bit (bit=1 -> BLACK)
+  const gray=new Float32Array(296*128);
+  for(let i=0;i<296*128;i++) gray[i]=0.299*imgData[i*4]+0.587*imgData[i*4+1]+0.114*imgData[i*4+2];
+  const out=new Uint8Array(4736);
+  for(let y=0;y<128;y++){
+    for(let x=0;x<296;x++){
+      const idx=y*296+x;
+      const old=gray[idx];
+      const nw=old<150?0:255;
+      const err=old-nw;
+      if(nw===0) out[(y*37)+(x>>3)] |= (0x80>>(x&7));
+      if(loadedImg){
+        if(x+1<296) gray[idx+1]+=err*7/16;
+        if(y+1<128){
+          if(x>0) gray[idx+295]+=err*3/16;
+          gray[idx+296]+=err*5/16;
+          if(x+1<296) gray[idx+297]+=err*1/16;
+        }
+      }
+    }
+  }
+  document.getElementById('st').textContent='正在推送刷新墨水屏...';
+  const r=await fetch('/offline_frame',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:out});
+  document.getElementById('st').textContent=r.ok?'已刷屏并进入 0 耗电定格！':'推送失败';
+}
+</script></body></html>
+)rawliteral";
+
+String buildSetupHtml() {
+  String html = FPSTR(SETUP_HTML);
+  html.replace("__SSID__", cfg.ssid);
+  html.replace("__PASS__", cfg.pass);
+  html.replace("__URL__", cfg.serverUrl);
+  html.replace("__SSID2__", cfg.ssid2);
+  html.replace("__PASS2__", cfg.pass2);
+  html.replace("__URL2__", cfg.serverUrl2);
+  html.replace("__SLEEP__", String(cfg.sleepSec));
+  html.replace("__SEL0__", cfg.stayAwake ? "" : "selected");
+  html.replace("__SEL1__", cfg.stayAwake ? "selected" : "");
+  return html;
+}
+
+void registerWebRoutes(bool sleepAfterOfflineFrame) {
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/html; charset=utf-8", buildSetupHtml());
+  });
+
+  server.on("/save", HTTP_POST, []() {
+    String ssid  = server.arg("ssid");
+    String pass  = server.arg("pass");
+    String url   = server.arg("url");
+    String ssid2 = server.arg("ssid2");
+    String pass2 = server.arg("pass2");
+    String url2  = server.arg("url2");
+    uint32_t slp = server.arg("sleep").toInt();
+    bool awake   = server.arg("awake") == "1";
+    if (url.endsWith("/")) url.remove(url.length() - 1);
+    if (url2.endsWith("/")) url2.remove(url2.length() - 1);
+    if (url2.isEmpty()) url2 = url;
+    saveConfig(ssid, pass, url, ssid2, pass2, url2, slp, awake);
+    lastHash[0] = '\0';
+    server.send(200, "text/html; charset=utf-8",
+                "<h3>Saved! Rebooting E290...</h3><p>Wi-Fi 1: " + ssid + "<br>Wi-Fi 2: " + ssid2 + "</p>");
+    delay(800);
+    ESP.restart();
+  });
+
+  server.on("/offline_frame", HTTP_POST, [sleepAfterOfflineFrame]() {
+    if (server.hasArg("plain")) {
+      String body = server.arg("plain");
+      if (body.length() == FRAME_SIZE) {
+        memcpy(frameBuf, body.c_str(), FRAME_SIZE);
+        server.send(200, "text/plain", "OK");
+        delay(200);
+        renderFrameBuffer();
+        if (sleepAfterOfflineFrame) {
+          goDeepSleep(0); // Indefinite deep sleep until User Button pressed
+        }
+        return;
+      }
+    }
+    server.send(400, "text/plain", "Expected 4736 bytes");
+  });
+
+  server.on("/push", HTTP_POST, []() {
+    if (server.hasArg("plain")) {
+      String body = server.arg("plain");
+      bool ok = false;
+      if (body.length() == FRAME_SIZE) {
+        memcpy(frameBuf, body.c_str(), FRAME_SIZE);
+        ok = true;
+      } else {
+        // Base64-encoded 4736-byte frame (avoids NUL-byte truncation in Arduino String!)
+        size_t outLen = 0;
+        int rc = mbedtls_base64_decode(
+          frameBuf, FRAME_SIZE, &outLen,
+          reinterpret_cast<const unsigned char*>(body.c_str()), body.length()
+        );
+        if (rc == 0 && outLen == FRAME_SIZE) {
+          ok = true;
+        }
+      }
+      if (ok) {
+        if (server.hasHeader("X-Frame-Hash")) {
+          String h = server.header("X-Frame-Hash");
+          strncpy(lastHash, h.c_str(), sizeof(lastHash) - 1);
+          lastHash[sizeof(lastHash) - 1] = '\0';
+        }
+        server.send(200, "text/plain", "OK");
+        delay(30);
+        Serial.println("[E290] Live /push received -> refreshing screen!");
+        renderFrameBuffer();
+        return;
+      }
+    }
+    server.send(400, "text/plain", "Expected 4736 bytes (raw or base64)");
+  });
+
+  const char* hdrs[] = {"X-Frame-Hash"};
+  server.collectHeaders(hdrs, 1);
+}
+
+void runSetupPortal() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.printf("[E290] Setup AP started: %s (%s)\n", AP_SSID, ip.toString().c_str());
+
+  showStatusScreen(
+    "ANTIGRAVITY E290 - SETUP",
+    String("Wi-Fi: ") + AP_SSID + " (Open)",
+    String("URL:   http://") + ip.toString(),
+    "1) Config Home Wi-Fi + Mac Server",
+    "2) Or push offline badge / camping card"
+  );
+
+  registerWebRoutes(true);
+  server.begin();
+
+  uint32_t startMs = millis();
+  while (true) {
+    esp_task_wdt_reset();
+    server.handleClient();
+    // Auto-sleep after 10 min idle in setup portal to protect battery
+    if (millis() - startMs > 10UL * 60UL * 1000UL) {
+      goDeepSleep(0);
+    }
+    delay(5);
+  }
+}
+
+// ---- Poll Mac Display Server ----
+
+// Resolve http://<name>.local:port using ESPmDNS with RTC + NVS last-known-IP fallback
+String resolveServerUrl(const String& rawUrl) {
+  int schemeIdx = rawUrl.indexOf("://");
+  int hostStart = (schemeIdx >= 0) ? schemeIdx + 3 : 0;
+  int colonIdx  = rawUrl.indexOf(':', hostStart);
+  int slashIdx  = rawUrl.indexOf('/', hostStart);
+  int hostEnd   = rawUrl.length();
+  if (colonIdx >= 0 && (slashIdx < 0 || colonIdx < slashIdx)) hostEnd = colonIdx;
+  else if (slashIdx >= 0) hostEnd = slashIdx;
+
+  String host = rawUrl.substring(hostStart, hostEnd);
+  if (host.endsWith(".local")) {
+    String mdnsName = host.substring(0, host.length() - 6);
+    IPAddress resolved(0, 0, 0, 0);
+    if (MDNS.begin("agy-e290")) {
+      resolved = MDNS.queryHost(mdnsName.c_str(), 2500);
+      MDNS.end();
+    }
+    if (resolved != IPAddress(0, 0, 0, 0)) {
+      String ipStr = resolved.toString();
+      if (ipStr != String(lastServerIp)) {
+        strncpy(lastServerIp, ipStr.c_str(), sizeof(lastServerIp) - 1);
+        lastServerIp[sizeof(lastServerIp) - 1] = '\0';
+        prefs.begin("e290cfg", false);
+        if (prefs.getString("lastip", "") != ipStr) {
+          prefs.putString("lastip", ipStr);
+        }
+        prefs.end();
+      }
+      String out = rawUrl.substring(0, hostStart) + ipStr + rawUrl.substring(hostEnd);
+      Serial.printf("[E290] mDNS %s -> %s\n", host.c_str(), ipStr.c_str());
+      return out;
+    }
+    // mDNS did not respond (e.g. Mac just woke from sleep) -> fall back to cached IP
+    String fallbackIp = String(lastServerIp);
+    if (fallbackIp.isEmpty()) {
+      prefs.begin("e290cfg", true);
+      fallbackIp = prefs.getString("lastip", "");
+      prefs.end();
+      if (!fallbackIp.isEmpty()) {
+        strncpy(lastServerIp, fallbackIp.c_str(), sizeof(lastServerIp) - 1);
+        lastServerIp[sizeof(lastServerIp) - 1] = '\0';
+      }
+    }
+    if (!fallbackIp.isEmpty()) {
+      String out = rawUrl.substring(0, hostStart) + fallbackIp + rawUrl.substring(hostEnd);
+      Serial.printf("[E290] mDNS miss, using fallback IP %s\n", fallbackIp.c_str());
+      return out;
+    }
+  }
+  return rawUrl;
+}
+
+bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
+  outSleepSec = cfg.sleepSec;
+
+  int mv = readBatteryMv();
+  int pct = mvToPercent(mv);
+
+  String baseUrl = resolveServerUrl(activeServerUrl);
+  String url = baseUrl + "/frame.bin?hash=" + String(lastHash);
+  if (pct >= 0) {
+    url += "&bat=" + String(pct) + "&mv=" + String(mv);
+  }
+  if (btnAction && btnAction[0] != '\0') {
+    url += "&btn=" + String(btnAction);
+  }
+
+  Serial.printf("[E290] GET %s\n", url.c_str());
+
+  // Fresh WiFiClient per attempt avoids stale socket state; 3 retries defeat transient Wi-Fi/ARP drops
+  int code = -1;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    WiFiClient client;
+    HTTPClient http;
+    http.setReuse(false);
+    http.setConnectTimeout(4000);
+    http.setTimeout(8000);
+    const char* headerKeys[] = {"X-Frame-Hash", "X-Sleep-Seconds", "X-Refresh-Mode"};
+    http.collectHeaders(headerKeys, 3);
+
+    if (!http.begin(client, url)) {
+      Serial.println("[E290] http.begin failed");
+      return false;
+    }
+
+    code = http.GET();
+    Serial.printf("[E290] Attempt %d HTTP %d (%s)\n", attempt, code, http.errorToString(code).c_str());
+
+    if (http.hasHeader("X-Sleep-Seconds")) {
+      outSleepSec = (uint32_t)http.header("X-Sleep-Seconds").toInt();
+    }
+
+    if (code == 304) {
+      Serial.println("[E290] Frame unchanged (304), skipping e-ink refresh.");
+      http.end();
+      failCount = 0;
+      return true;
+    }
+
+    if (code == 200) {
+      int len = http.getSize();
+      if (len != (int)FRAME_SIZE) {
+        Serial.printf("[E290] Unexpected frame length: %d\n", len);
+        http.end();
+        return false;
+      }
+      WiFiClient* stream = http.getStreamPtr();
+      size_t got = 0;
+      uint32_t t0 = millis();
+      while (got < FRAME_SIZE && millis() - t0 < 8000) {
+        size_t avail = stream->available();
+        if (avail > 0) {
+          size_t toRead = min(avail, FRAME_SIZE - got);
+          got += stream->readBytes(frameBuf + got, toRead);
+        } else {
+          delay(2);
+        }
+      }
+      String newHash = http.hasHeader("X-Frame-Hash") ? http.header("X-Frame-Hash") : "";
+      http.end();
+
+      if (got == FRAME_SIZE) {
+        // Stagger peak currents on battery: shut down Wi-Fi radio BEFORE firing E-Ink charge pump!
+        if (!cfg.stayAwake) {
+          WiFi.disconnect(true);
+          WiFi.mode(WIFI_OFF);
+          delay(100); // Let 3.3V rail & decoupling caps fully recover before VExtOn()
+        }
+        renderFrameBuffer();
+        if (!newHash.isEmpty()) {
+          strncpy(lastHash, newHash.c_str(), sizeof(lastHash) - 1);
+          lastHash[sizeof(lastHash) - 1] = '\0';
+        }
+        failCount = 0;
+        return true;
+      }
+      return false;
+    }
+
+    http.end();
+    if (attempt < 3) {
+      delay(350 * attempt);
+    }
+  }
+  return false;
+}
+
+bool tryConnectSingle(const String& ssid, const String& pass, uint32_t timeoutMs) {
+  if (ssid.isEmpty()) return false;
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false); // Keep Wi-Fi responsive 24/7 (no modem-sleep SYN drops)
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  // Standard full TX power (no 11dBm throttling)
+  Serial.printf("[E290] Trying Wi-Fi: %s", ssid.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
+    esp_task_wdt_reset();
+    delay(200);
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    delay(150); // Let DHCP/ARP settle before first TCP SYN
+    Serial.printf("[E290] Connected to %s! IP: %s RSSI: %d\n",
+                  ssid.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    return true;
+  }
+  WiFi.disconnect(false);
+  return false;
+}
+
+bool connectHomeWiFi() {
+  WiFi.mode(WIFI_STA);
+  if (tryConnectSingle(cfg.ssid, cfg.pass, cfg.ssid2.isEmpty() ? 12000 : 7500)) {
+    activeServerUrl = cfg.serverUrl;
+    return true;
+  }
+  if (!cfg.ssid2.isEmpty() && tryConnectSingle(cfg.ssid2, cfg.pass2, 8000)) {
+    activeServerUrl = cfg.serverUrl2;
+    return true;
+  }
+  return false;
+}
+
+// ---- Main Entry ----
+
+uint32_t lastPollMs = 0;
+uint32_t lastWifiCheckMs = 0;
+bool lastPollOk = true;
+
+void setup() {
+  // Standard 240MHz CPU + 60s hardware watchdog (Meshtastic-style continuous stability)
+  esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+  esp_task_wdt_add(NULL);
+  Serial.begin(115200);
+  delay(120);
+
+  rtc_gpio_deinit(GPIO_NUM_21);
+  rtc_gpio_deinit(GPIO_NUM_0);
+  pinMode(PIN_USER_BTN, INPUT_PULLUP);
+  pinMode(PIN_PRG_BTN, INPUT_PULLUP);
+  loadConfig();
+
+  // Detect which button woke us from deep sleep
+  const char* wakeBtn = "";
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (cause == ESP_SLEEP_WAKEUP_EXT1) {
+    uint64_t mask = esp_sleep_get_ext1_wakeup_status();
+    if (mask & (1ULL << PIN_USER_BTN)) wakeBtn = "c";
+    else if (mask & (1ULL << PIN_PRG_BTN)) wakeBtn = "p";
+  }
+
+  // Hold C button (GPIO 21) on boot/wake for >1.2s -> Setup & Offline Badge AP
+  if (digitalRead(PIN_USER_BTN) == LOW) {
+    uint32_t holdStart = millis();
+    while (digitalRead(PIN_USER_BTN) == LOW && millis() - holdStart < 1500) {
+      delay(20);
+    }
+    if (millis() - holdStart >= 1200) {
+      runSetupPortal();
+    }
+  }
+
+  // First boot (no Wi-Fi saved yet) -> Setup AP
+  if (cfg.ssid.isEmpty()) {
+    runSetupPortal();
+  }
+
+  if (!connectHomeWiFi()) {
+    failCount++;
+    if (!cfg.stayAwake) {
+      // Battery deep-sleep mode: keep existing e-ink image intact when outside home Wi-Fi
+      goDeepSleep(cfg.sleepSec > 0 ? cfg.sleepSec : 300);
+    }
+    Serial.println("[E290] Initial Wi-Fi failed; staying online in Always-On loop to auto-reconnect.");
+    lastPollOk = false;
+  } else {
+    esp_task_wdt_reset();
+    uint32_t nextSleep = cfg.sleepSec;
+    lastPollOk = pollServerAndRender(nextSleep, wakeBtn);
+    esp_task_wdt_reset();
+    if (!lastPollOk) {
+      failCount++;
+    }
+    if (!cfg.stayAwake) {
+      goDeepSleep(nextSleep);
+    }
+  }
+
+  // Always-On Desktop Mode: stay connected, serve /push (<1s live updates), instant C/P buttons
+  registerWebRoutes(false);
+  server.begin();
+  Serial.printf("[E290] Always-On Desktop Mode ACTIVE! Live push ready at http://%s/push\n",
+                WiFi.localIP().toString().c_str());
+  lastPollMs = millis();
+  lastWifiCheckMs = millis();
+}
+
+void loop() {
+  // Continuous event loop (no deep-sleep reboots!)
+  esp_task_wdt_reset();
+
+  // Keep Wi-Fi healthy across router reboots
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiCheckMs >= 10000UL) {
+    lastWifiCheckMs = millis();
+    Serial.println("[E290] Wi-Fi lost, reconnecting...");
+    if (connectHomeWiFi()) {
+      uint32_t s = cfg.sleepSec;
+      lastPollOk = pollServerAndRender(s, "");
+      lastPollMs = millis();
+    }
+  }
+
+  server.handleClient();
+
+  if (digitalRead(PIN_USER_BTN) == LOW) {
+    uint32_t t0 = millis();
+    while (digitalRead(PIN_USER_BTN) == LOW && millis() - t0 < 2200) {
+      esp_task_wdt_reset();
+      delay(20);
+    }
+    if (millis() - t0 >= 1800) {
+      runSetupPortal();
+    } else if (millis() - t0 >= 40) {
+      Serial.println("[E290] Button C pressed -> switching mode");
+      if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
+        uint32_t s = cfg.sleepSec;
+        lastPollOk = pollServerAndRender(s, "c");
+        lastPollMs = millis();
+      }
+    }
+  }
+
+  if (digitalRead(PIN_PRG_BTN) == LOW) {
+    uint32_t t0 = millis();
+    while (digitalRead(PIN_PRG_BTN) == LOW && millis() - t0 < 1500) {
+      esp_task_wdt_reset();
+      delay(20);
+    }
+    if (millis() - t0 >= 40) {
+      Serial.println("[E290] Button P pressed -> refreshing");
+      if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
+        uint32_t s = cfg.sleepSec;
+        lastPollOk = pollServerAndRender(s, "p");
+        lastPollMs = millis();
+      }
+    }
+  }
+
+  // Periodic sync: normal interval on success, fast 30s auto-recovery if Mac was asleep
+  uint32_t intervalMs = lastPollOk ? ((cfg.sleepSec > 0 ? cfg.sleepSec : 300) * 1000UL) : 30000UL;
+  if (WiFi.status() == WL_CONNECTED && millis() - lastPollMs >= intervalMs) {
+    uint32_t s = cfg.sleepSec;
+    lastPollOk = pollServerAndRender(s, "");
+    lastPollMs = millis();
+  }
+  delay(10);
+}

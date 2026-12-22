@@ -1,0 +1,22 @@
+# Runtime state, logs, personal configs, and rendered frames (NEVER commit!)
+data/
+*.log
+*.env
+
+# Personal Apple Shortcuts (contain local hostname & signing metadata)
+*.shortcut
+
+# PlatformIO build artifacts
+firmware/.pio/
+.pio/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS / Editor clutter
+.DS_Store
+.vscode/
+.idea/
