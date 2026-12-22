@@ -50,7 +50,8 @@ jobs:
           cp firmware/.pio/build/vision_master_e290/firmware.bin docs/firmware/
           BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name "boot_app0.bin" | head -n 1)
           cp "$BOOT_APP0" docs/firmware/boot_app0.bin
-          VERSION="${GITHUB_REF_NAME:-2.0.0}"
+          VERSION=$(grep -oE '#define FW_VERSION "[^"]+"' firmware/src/main.cpp | cut -d'"' -f2)
+          VERSION="${VERSION:-2.0.0}"
           cat > docs/manifest.json <<EOF
           {
             "name": "Vision Master E290 Display",
@@ -87,6 +88,7 @@ jobs:
 
   deploy-pages:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
