@@ -6,6 +6,7 @@
 #include <DNSServer.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <esp_idf_version.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/base64.h>
@@ -733,7 +734,18 @@ bool lastPollOk = true;
 
 void setup() {
   // Standard 240MHz CPU + 60s hardware watchdog (Meshtastic-style continuous stability)
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t wdt_cfg = {
+    .timeout_ms = WDT_TIMEOUT_SEC * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic = true,
+  };
+  if (esp_task_wdt_init(&wdt_cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_reconfigure(&wdt_cfg);
+  }
+#else
   esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+#endif
   esp_task_wdt_add(NULL);
   Serial.begin(115200);
   delay(120);
