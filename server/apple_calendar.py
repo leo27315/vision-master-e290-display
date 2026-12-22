@@ -9,10 +9,14 @@ import imaplib
 import email
 from email.header import decode_header
 import json
+import os
+import re
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +27,67 @@ _mail_cache: dict[str, Any] = {"ts": 0.0, "messages": [], "unread_total": 0, "so
 MAIL_CONFIG_FILE = Path(__file__).resolve().parent.parent / "data" / "mail_config.json"
 
 
+def _fetch_ics_calendar(ics_url: str, max_events: int = 5) -> list[dict]:
+    """Cross-platform lightweight iCalendar (.ics) URL parser for Linux/Docker/Windows/macOS."""
+    req = urllib.request.Request(ics_url, headers={"User-Agent": "E290-Display/2.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        text = resp.read().decode("utf-8", errors="replace")
+    # Unfold folded ICS lines (RFC 5545)
+    text = re.sub(r"\r?\n[ \t]", "", text)
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    window_end = today_start + timedelta(days=2)
+
+    parsed: list[tuple[datetime, dict]] = []
+    for block in text.split("BEGIN:VEVENT")[1:]:
+        body = block.split("END:VEVENT", 1)[0]
+        m_dt = re.search(r"^DTSTART[^:]*:([^\r\n]+)", body, flags=re.M)
+        m_sum = re.search(r"^SUMMARY[^:]*:([^\r\n]+)", body, flags=re.M)
+        if not m_dt or not m_sum:
+            continue
+        raw_dt = m_dt.group(1).strip()
+        summary = m_sum.group(1).strip().replace("\\,", ",").replace("\\n", " ")
+        all_day = len(raw_dt) == 8 and raw_dt.isdigit()
+        try:
+            if all_day:
+                dt = datetime.strptime(raw_dt, "%Y%m%d")
+            elif raw_dt.endswith("Z"):
+                dt = datetime.strptime(raw_dt, "%Y%m%dT%H%M%SZ") + (datetime.now() - datetime.utcnow())
+            else:
+                dt = datetime.strptime(raw_dt[:15], "%Y%m%dT%H%M%S")
+        except ValueError:
+            continue
+        if today_start <= dt < window_end:
+            is_today = dt.date() == now.date()
+            if all_day:
+                t_str = "全天" if is_today else "明·全天"
+            else:
+                hhmm = dt.strftime("%H:%M")
+                t_str = hhmm if is_today else f"明{hhmm}"
+            parsed.append((dt, {"time": t_str, "title": summary}))
+    parsed.sort(key=lambda x: x[0])
+    return [ev for _, ev in parsed[:max_events]]
+
+
 def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300) -> list[dict]:
     now = time.time()
     if now - _cal_cache["ts"] < ttl_seconds and _cal_cache["ts"] > 0:
         return list(_cal_cache["events"])
+
+    # Cross-platform ICS URL override (works on Linux / Docker / Windows / macOS!)
+    ics_url = os.environ.get("E290_ICS_URL", "").strip()
+    if ics_url:
+        try:
+            events = _fetch_ics_calendar(ics_url, max_events=max_events)
+            _cal_cache.update({"ts": now, "events": events, "error": None})
+            return events
+        except Exception as exc:
+            _cal_cache.update({"ts": now, "error": str(exc)})
+            return list(_cal_cache["events"])
+
+    if sys.platform != "darwin":
+        _cal_cache.update({"ts": now, "events": [], "error": "Set E290_ICS_URL on non-macOS hosts"})
+        return []
 
     # JXA script reads today & tomorrow events from Calendar.app
     jxa = r"""

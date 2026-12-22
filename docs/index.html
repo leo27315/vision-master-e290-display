@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vision Master E290 Display — 1-Click Web Flasher</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root { --bg:#0b0d12; --card:#141821; --border:#262d3d; --fg:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --gold:#facc15; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:32px 16px; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; line-height:1.6; }
+    .wrap { max-width:740px; margin:0 auto; }
+    .hero { text-align:center; margin-bottom:28px; }
+    .badge { display:inline-block; background:#172554; color:var(--accent); border:1px solid #1e3a8a; border-radius:999px; padding:4px 12px; font-size:12px; font-weight:600; margin-bottom:10px; }
+    h1 { font-size:30px; margin:0 0 10px; letter-spacing:-0.02em; }
+    .sub { color:var(--muted); margin:0 auto; max-width:580px; font-size:15px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:24px; margin-bottom:18px; }
+    .flash-box { text-align:center; padding:28px 20px; }
+    esp-web-install-button { --esp-tools-button-color:#0ea5e9; --esp-tools-button-text-color:#ffffff; }
+    .steps { margin:14px 0 0; padding-left:20px; color:#cbd5e1; font-size:14px; }
+    .steps li { margin-bottom:8px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px; margin-top:10px; }
+    .feat { background:#0f131b; border:1px solid var(--border); border-radius:12px; padding:14px; font-size:13px; }
+    .feat strong { display:block; margin-bottom:4px; color:#fff; font-size:14px; }
+    .support { display:flex; flex-wrap:wrap; gap:10px; justify-content:center; margin-top:18px; }
+    a.btn { text-decoration:none; padding:10px 16px; border-radius:10px; font-weight:600; font-size:14px; display:inline-flex; align-items:center; gap:6px; }
+    a.gh { background:#1e293b; color:#fff; border:1px solid #334155; }
+    a.coffee { background:var(--gold); color:#111827; }
+    code { background:#0f172a; padding:2px 6px; border-radius:5px; font-size:13px; color:#7dd3fc; }
+    footer { text-align:center; color:var(--muted); font-size:12px; margin-top:24px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div class="badge">ESP32-S3 · 296×128 E-Ink · Open Source MIT</div>
+      <h1>Heltec Vision Master E290 Display</h1>
+      <p class="sub">Turn your Vision Master E290 into a sub-second wireless AI coding monitor, smart calendar/mail desk screen, and zero-power offline badge — flash directly from Chrome or Edge in 20 seconds.</p>
+    </div>
+
+    <div class="card flash-box">
+      <h2 style="margin-top:0">1-Click Browser Web Flasher</h2>
+      <p style="color:var(--muted);font-size:14px;margin-bottom:20px">Plug your Heltec Vision Master E290 into USB-C, then click below (Chrome / Edge / Brave required):</p>
+      <esp-web-install-button manifest="./manifest.json">
+        <button slot="activate" style="background:#0ea5e9;color:#fff;border:none;border-radius:12px;padding:14px 28px;font-size:16px;font-weight:700;cursor:pointer">
+          ⚡ Connect & Flash E290 (v2.0.0)
+        </button>
+        <span slot="unsupported">Your browser does not support Web Serial. Please open this page in Chrome or Edge.</span>
+      </esp-web-install-button>
+      <p style="color:var(--muted);font-size:12px;margin-top:16px">
+        Tip: If the port does not appear, hold <code>P (BOOT)</code> → tap <code>RST</code> → release <code>P</code> after 0.5s, then click Flash. Tap <code>RST</code> once after flashing completes.
+      </p>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">What's Included in v2.0.0</h3>
+      <div class="grid">
+        <div class="feat"><strong>⚡ ~0.5s Fast Partial Refresh</strong>Flicker-free fast updates with automatic full clean pass every 8 refreshes.</div>
+        <div class="feat"><strong>🤖 1s Live Push & AI Hooks</strong>Instant <code>POST /push</code> & <code>/api/hook</code> for Claude Code, Cursor, Antigravity & Home Assistant.</div>
+        <div class="feat"><strong>🌐 Web OTA Updates</strong>Upload future <code>firmware.bin</code> wirelessly at <code>http://&lt;ip&gt;/update</code> — no cables needed.</div>
+        <div class="feat"><strong>🪪 Zero-Power Offline Badge</strong>Hold <code>C</code> to open <code>AGY-E290-Setup</code> Captive Portal for parking signs or camping cards.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">Quick Setup After Flashing</h3>
+      <ol class="steps">
+        <li>Connect your phone or laptop to the open Wi-Fi hotspot <code>AGY-E290-Setup</code> (the Captive Portal opens automatically, or visit <code>http://192.168.4.1</code>).</li>
+        <li>Enter your 2.4GHz Wi-Fi credentials and your host server URL (e.g. <code>http://your-host.local:8790</code>).</li>
+        <li>Start the companion server via Docker (<code>docker compose up -d</code>) or Python (<code>python3 server/e290_server.py</code>).</li>
+      </ol>
+      <div class="support">
+        <a class="btn gh" href="https://github.com/leo27315/vision-master-e290-display" target="_blank" rel="noopener">⭐ Star on GitHub</a>
+        <a class="btn coffee" href="https://github.com/leo27315/vision-master-e290-display#support-this-project" target="_blank" rel="noopener">☕ Support This Project</a>
+      </div>
+    </div>
+
+    <footer>MIT Licensed · Built for Heltec Vision Master E290 (ESP32-S3)</footer>
+  </div>
+</body>
+</html>

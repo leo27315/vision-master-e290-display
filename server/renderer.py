@@ -27,6 +27,11 @@ FONT_CANDIDATES = [
     "/System/Library/Fonts/STHeiti Light.ttc",
     "/Library/Fonts/AdobeHeitiStd-Regular.otf",
     "/System/Library/Fonts/Supplemental/Songti.ttc",
+    # Linux / Docker CJK & Latin fallbacks
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ]
 
 BOLD_FONT_CANDIDATES = [
@@ -34,6 +39,11 @@ BOLD_FONT_CANDIDATES = [
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/Library/Fonts/AdobeFanHeitiStd-Bold.otf",
     "/System/Library/Fonts/STHeiti Light.ttc",
+    # Linux / Docker CJK & Latin bold fallbacks
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
 
 WEEKDAYS_ZH = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]

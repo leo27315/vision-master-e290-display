@@ -51,7 +51,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "mail_page": 0,
     "mail_index": -1,
     "sleep_seconds": 300,
-    "refresh_mode": "full",
+    "refresh_mode": "auto",
     "rotate_180": True,
     "updated_at": "",
     "frame_hash": "",
@@ -167,6 +167,7 @@ def _notify_e290_live_push(frame: bytes, fhash: str) -> None:
             headers={
                 "Content-Type": "text/plain",
                 "X-Frame-Hash": fhash,
+                "X-Refresh-Mode": str(STATE.get("refresh_mode", "auto")),
             },
         )
         with urllib.request.urlopen(req, timeout=2.5):
@@ -581,6 +582,50 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": True}).encode(), "application/json")
             except Exception as exc:
                 self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/hook":
+            # Universal AI Coding Agent / Home Assistant / Webhook notification endpoint
+            # Accepts Claude Code Stop/Notification hooks, Cursor/Antigravity/Home Assistant JSON
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                hook_event = str(payload.get("hook_event_name") or payload.get("event") or "").strip()
+                title = str(payload.get("title") or "").strip()
+                status = str(payload.get("status") or "").strip()
+                body = str(payload.get("body") or payload.get("message") or "").strip()
+                footer = str(payload.get("footer") or "").strip()
+
+                if not title:
+                    title = "CLAUDE CODE" if hook_event else "AI AGENT"
+                if not status:
+                    low = hook_event.lower()
+                    if "error" in low or "fail" in low:
+                        status = "ALERT"
+                    elif "notif" in low or "wait" in low or "perm" in low:
+                        status = "REMIND"
+                    else:
+                        status = "DONE"
+                if not body:
+                    cwd = str(payload.get("cwd") or "")
+                    proj = Path(cwd).name if cwd else ""
+                    if hook_event == "Stop":
+                        body = f"Task completed{(' in ' + proj) if proj else ''}!\nReady for your review."
+                    elif hook_event:
+                        body = f"Event: {hook_event}{(' · ' + proj) if proj else ''}"
+                    else:
+                        body = "Notification received."
+
+                with LOCK:
+                    STATE["mode"] = "agy"
+                    STATE["title"] = title
+                    STATE["status"] = status
+                    STATE["body"] = body
+                    STATE["footer"] = footer or datetime.now().strftime("%H:%M")
+                    frame, fhash = render_current_state()
+                threading.Thread(target=_notify_e290_live_push, args=(frame, fhash), daemon=True).start()
+                self._send(200, json.dumps({"ok": True, "frame_hash": fhash}, ensure_ascii=False).encode(), "application/json")
+            except Exception as exc:
+                self._send(400, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
             return
 
         if parsed.path == "/api/upload":

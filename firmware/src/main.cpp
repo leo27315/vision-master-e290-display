@@ -3,6 +3,8 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
+#include <DNSServer.h>
+#include <Update.h>
 #include <Preferences.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
@@ -10,7 +12,10 @@
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
 
+#define FW_VERSION "2.0.0"
+
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60; // Hardware watchdog auto-reset on any hang
+static constexpr uint8_t  FULL_REFRESH_EVERY = 8; // Full clean pass every N fast partial updates
 
 // Heltec Vision Master E290 pins
 #define PIN_USER_BTN   21   // C / USER button on VME290 (active LOW, RTC GPIO)
@@ -28,8 +33,12 @@ static const char* AP_SSID            = "AGY-E290-Setup";
 EInkDisplay_VisionMasterE290 display;
 Preferences prefs;
 WebServer server(80);
+DNSServer dnsServer;
 
 uint8_t frameBuf[FRAME_SIZE];
+bool displayHasBaseFrame = false;
+uint8_t fastRefreshCount = 0;
+uint32_t totalRefreshCount = 0;
 
 RTC_DATA_ATTR char lastHash[24] = "";
 RTC_DATA_ATTR char lastServerIp[20] = "";
@@ -106,7 +115,9 @@ int mvToPercent(int mv) {
 }
 
 void showStatusScreen(const char* title, const String& l1, const String& l2, const String& l3, const String& l4 = "") {
+  esp_task_wdt_reset();
   Platform::VExtOn();
+  display.fastmodeOff();
   display.landscape();
   display.setBackgroundColor(WHITE);
   display.clearMemory();
@@ -129,17 +140,38 @@ void showStatusScreen(const char* title, const String& l1, const String& l2, con
     display.print(l4);
   }
   display.update();
+  displayHasBaseFrame = true;
+  fastRefreshCount = 0;
+  esp_task_wdt_reset();
 }
 
-void renderFrameBuffer() {
+void renderFrameBuffer(bool forceFull = false) {
   esp_task_wdt_reset();
   Platform::VExtOn();
+
+  bool useFast = cfg.stayAwake && displayHasBaseFrame && !forceFull && (fastRefreshCount < FULL_REFRESH_EVERY);
+  if (useFast) {
+    display.fastmodeOn(false);
+    fastRefreshCount++;
+  } else {
+    display.fastmodeOff();
+    fastRefreshCount = 0;
+  }
+
   display.landscape();
   display.setBackgroundColor(WHITE);
   display.clearMemory();
   display.drawBitmap(0, 0, frameBuf, DISP_W, DISP_H, BLACK);
   display.update();
-  Platform::VExtOff(); // Always power down E-Ink charge pump between refreshes!
+  displayHasBaseFrame = true;
+  totalRefreshCount++;
+
+  // Only cut VExt in deep-sleep mode; in Always-On mode EPD stays in low-power controller sleep
+  // while preserving differential RAM for flicker-free ~0.5s partial updates!
+  if (!cfg.stayAwake) {
+    Platform::VExtOff();
+    displayHasBaseFrame = false;
+  }
   esp_task_wdt_reset();
 }
 
@@ -229,6 +261,16 @@ canvas{width:100%;max-width:296px;border:1px solid #666;background:#fff;display:
   <div class="tip" id="st">修改文字即时预览，推送后自动 0 耗电定格；按机身 User 键唤醒。</div>
 </div>
 
+<div class="card">
+  <h2>3. 无线固件升级 (Web OTA · v__FWVER__)</h2>
+  <form method="POST" action="/update" enctype="multipart/form-data">
+    <label>选择 PlatformIO 编译的 firmware.bin</label>
+    <input type="file" name="firmware" accept=".bin" required>
+    <button type="submit">开始无线 OTA 升级</button>
+  </form>
+  <div class="tip">升级完成后设备会自动重启，无需插线或按 BOOT 键。</div>
+</div>
+
 <script>
 const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
 let loadedImg=null;
@@ -300,6 +342,7 @@ String buildSetupHtml() {
   html.replace("__SLEEP__", String(cfg.sleepSec));
   html.replace("__SEL0__", cfg.stayAwake ? "" : "selected");
   html.replace("__SEL1__", cfg.stayAwake ? "selected" : "");
+  html.replace("__FWVER__", FW_VERSION);
   return html;
 }
 
@@ -369,32 +412,111 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
           strncpy(lastHash, h.c_str(), sizeof(lastHash) - 1);
           lastHash[sizeof(lastHash) - 1] = '\0';
         }
+        bool forceFull = server.hasHeader("X-Refresh-Mode") && server.header("X-Refresh-Mode") == "full";
         server.send(200, "text/plain", "OK");
         delay(30);
-        Serial.println("[E290] Live /push received -> refreshing screen!");
-        renderFrameBuffer();
+        Serial.printf("[E290] Live /push received (full=%d) -> refreshing screen!\n", forceFull ? 1 : 0);
+        renderFrameBuffer(forceFull);
         return;
       }
     }
     server.send(400, "text/plain", "Expected 4736 bytes (raw or base64)");
   });
 
-  const char* hdrs[] = {"X-Frame-Hash"};
-  server.collectHeaders(hdrs, 1);
+  // Device status / telemetry JSON API
+  server.on("/api/info", HTTP_GET, []() {
+    int mv = readBatteryMv();
+    int pct = mvToPercent(mv);
+    String json = "{";
+    json += "\"fw\":\"" FW_VERSION "\",";
+    json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+    json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
+    json += "\"uptime_s\":" + String(millis() / 1000UL) + ",";
+    json += "\"stay_awake\":" + String(cfg.stayAwake ? "true" : "false") + ",";
+    json += "\"battery_mv\":" + String(mv) + ",";
+    json += "\"battery_pct\":" + String(pct) + ",";
+    json += "\"refreshes\":" + String(totalRefreshCount) + ",";
+    json += "\"fast_since_full\":" + String(fastRefreshCount);
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+
+  // Web OTA firmware upload endpoint (GET form or POST multipart firmware.bin)
+  server.on("/update", HTTP_GET, []() {
+    String html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                  "<title>E290 OTA Update</title></head><body style='font-family:sans-serif;background:#111;color:#eee;padding:24px'>"
+                  "<h2>E290 Web OTA (Current: v" FW_VERSION ")</h2>"
+                  "<form method='POST' action='/update' enctype='multipart/form-data'>"
+                  "<input type='file' name='firmware' accept='.bin' required><br><br>"
+                  "<button type='submit' style='padding:10px 18px;font-size:15px'>Upload & Flash</button></form></body></html>";
+    server.send(200, "text/html; charset=utf-8", html);
+  });
+
+  server.on(
+    "/update",
+    HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      server.sendHeader("Connection", "close");
+      server.send(ok ? 200 : 500, "text/plain", ok ? "OTA OK! Rebooting...\n" : "OTA FAILED!\n");
+      delay(400);
+      if (ok) {
+        ESP.restart();
+      }
+    },
+    []() {
+      HTTPUpload& upload = server.upload();
+      esp_task_wdt_reset();
+      if (upload.status == UPLOAD_FILE_START) {
+        Serial.printf("[E290] OTA Start: %s\n", upload.filename.c_str());
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        if (Update.end(true)) {
+          Serial.printf("[E290] OTA Success: %u bytes\n", upload.totalSize);
+        } else {
+          Update.printError(Serial);
+        }
+      }
+    }
+  );
+
+  // Captive portal redirect for unknown URLs (helps iOS/Android auto-open setup UI!)
+  if (sleepAfterOfflineFrame) {
+    server.onNotFound([]() {
+      server.sendHeader("Location", "http://192.168.4.1/", true);
+      server.send(302, "text/plain", "");
+    });
+  }
+
+  const char* hdrs[] = {"X-Frame-Hash", "X-Refresh-Mode"};
+  server.collectHeaders(hdrs, 2);
 }
 
 void runSetupPortal() {
+  // Cleanly stop any existing STA WebServer before switching into AP Captive Portal!
+  server.stop();
+  WiFi.disconnect(true);
+  delay(120);
+
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID);
+  delay(100);
   IPAddress ip = WiFi.softAPIP();
-  Serial.printf("[E290] Setup AP started: %s (%s)\n", AP_SSID, ip.toString().c_str());
+  dnsServer.start(53, "*", ip);
+  Serial.printf("[E290] Setup Captive Portal started: %s (%s)\n", AP_SSID, ip.toString().c_str());
 
   showStatusScreen(
-    "ANTIGRAVITY E290 - SETUP",
+    "E290 SETUP & OFFLINE BADGE",
     String("Wi-Fi: ") + AP_SSID + " (Open)",
     String("URL:   http://") + ip.toString(),
-    "1) Config Home Wi-Fi + Mac Server",
-    "2) Or push offline badge / camping card"
+    "1) Config Home/Office Wi-Fi",
+    "2) Or push offline badge / card"
   );
 
   registerWebRoutes(true);
@@ -403,9 +525,11 @@ void runSetupPortal() {
   uint32_t startMs = millis();
   while (true) {
     esp_task_wdt_reset();
+    dnsServer.processNextRequest();
     server.handleClient();
     // Auto-sleep after 10 min idle in setup portal to protect battery
     if (millis() - startMs > 10UL * 60UL * 1000UL) {
+      dnsServer.stop();
       goDeepSleep(0);
     }
     delay(5);
@@ -534,6 +658,7 @@ bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
         }
       }
       String newHash = http.hasHeader("X-Frame-Hash") ? http.header("X-Frame-Hash") : "";
+      bool forceFull = http.hasHeader("X-Refresh-Mode") && http.header("X-Refresh-Mode") == "full";
       http.end();
 
       if (got == FRAME_SIZE) {
@@ -543,7 +668,7 @@ bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
           WiFi.mode(WIFI_OFF);
           delay(100); // Let 3.3V rail & decoupling caps fully recover before VExtOn()
         }
-        renderFrameBuffer();
+        renderFrameBuffer(forceFull);
         if (!newHash.isEmpty()) {
           strncpy(lastHash, newHash.c_str(), sizeof(lastHash) - 1);
           lastHash[sizeof(lastHash) - 1] = '\0';

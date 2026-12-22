@@ -1,0 +1,14 @@
+services:
+  e290-display:
+    build: .
+    container_name: e290-display
+    restart: unless-stopped
+    ports:
+      - "8790:8790"
+    environment:
+      - TZ=Asia/Shanghai
+      - E290_PORT=8790
+      # Optional: cross-platform iCalendar (.ics) URL (Google Calendar / iCloud / Nextcloud)
+      - E290_ICS_URL=${E290_ICS_URL:-}
+    volumes:
+      - ./data:/app/data
