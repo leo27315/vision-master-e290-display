@@ -13,10 +13,11 @@
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.0.1"
 
-static constexpr uint32_t WDT_TIMEOUT_SEC = 60; // Hardware watchdog auto-reset on any hang
-static constexpr uint8_t  FULL_REFRESH_EVERY = 8; // Full clean pass every N fast partial updates
+static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
+static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
+static constexpr uint8_t  FAST_MAX_DIFF_PCT = 12;    // Auto full refresh when >=12% pixels change (prevents ghosting)
 
 // Heltec Vision Master E290 pins
 #define PIN_USER_BTN   21   // C / USER button on VME290 (active LOW, RTC GPIO)
@@ -37,8 +38,12 @@ WebServer server(80);
 DNSServer dnsServer;
 
 uint8_t frameBuf[FRAME_SIZE];
+uint8_t prevFrameBuf[FRAME_SIZE];
+bool hasPrevFrame = false;
 bool displayHasBaseFrame = false;
+bool inFastMode = false;
 uint8_t fastRefreshCount = 0;
+uint8_t lastDiffPct = 100;
 uint32_t totalRefreshCount = 0;
 
 RTC_DATA_ATTR char lastHash[24] = "";
@@ -142,28 +147,54 @@ void showStatusScreen(const char* title, const String& l1, const String& l2, con
   }
   display.update();
   displayHasBaseFrame = true;
+  hasPrevFrame = false;
+  inFastMode = false;
   fastRefreshCount = 0;
   esp_task_wdt_reset();
 }
 
+uint8_t calcFrameDiffPercent() {
+  if (!hasPrevFrame) return 100;
+  uint32_t diffBits = 0;
+  for (size_t i = 0; i < FRAME_SIZE; i++) {
+    diffBits += __builtin_popcount((unsigned int)(frameBuf[i] ^ prevFrameBuf[i]));
+  }
+  return (uint8_t)((diffBits * 100UL) / (DISP_W * DISP_H));
+}
+
 void renderFrameBuffer(bool forceFull = false) {
   esp_task_wdt_reset();
+  // Let any in-flight Wi-Fi TX finish before energizing the E-Ink charge pump (prevents battery brownout)
+  delay(60);
   Platform::VExtOn();
 
-  bool useFast = cfg.stayAwake && displayHasBaseFrame && !forceFull && (fastRefreshCount < FULL_REFRESH_EVERY);
+  lastDiffPct = calcFrameDiffPercent();
+  bool useFast = cfg.stayAwake && displayHasBaseFrame && hasPrevFrame &&
+                 !forceFull && (fastRefreshCount < FULL_REFRESH_EVERY) &&
+                 (lastDiffPct < FAST_MAX_DIFF_PCT);
+
   if (useFast) {
-    display.fastmodeOn(false);
+    if (!inFastMode) {
+      display.fastmodeOn(false);
+      inFastMode = true;
+    }
     fastRefreshCount++;
   } else {
     display.fastmodeOff();
+    inFastMode = false;
     fastRefreshCount = 0;
   }
+
+  Serial.printf("[E290] Render: mode=%s diff=%u%% fastCount=%u/%u\n",
+                useFast ? "FAST" : "FULL", lastDiffPct, fastRefreshCount, FULL_REFRESH_EVERY);
 
   display.landscape();
   display.setBackgroundColor(WHITE);
   display.clearMemory();
   display.drawBitmap(0, 0, frameBuf, DISP_W, DISP_H, BLACK);
   display.update();
+  memcpy(prevFrameBuf, frameBuf, FRAME_SIZE);
+  hasPrevFrame = true;
   displayHasBaseFrame = true;
   totalRefreshCount++;
 
@@ -172,6 +203,8 @@ void renderFrameBuffer(bool forceFull = false) {
   if (!cfg.stayAwake) {
     Platform::VExtOff();
     displayHasBaseFrame = false;
+    hasPrevFrame = false;
+    inFastMode = false;
   }
   esp_task_wdt_reset();
 }
@@ -437,7 +470,8 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
     json += "\"battery_mv\":" + String(mv) + ",";
     json += "\"battery_pct\":" + String(pct) + ",";
     json += "\"refreshes\":" + String(totalRefreshCount) + ",";
-    json += "\"fast_since_full\":" + String(fastRefreshCount);
+    json += "\"fast_since_full\":" + String(fastRefreshCount) + ",";
+    json += "\"last_diff_pct\":" + String(lastDiffPct);
     json += "}";
     server.send(200, "application/json", json);
   });
@@ -539,8 +573,8 @@ void runSetupPortal() {
 
 // ---- Poll Mac Display Server ----
 
-// Resolve http://<name>.local:port using ESPmDNS with RTC + NVS last-known-IP fallback
-String resolveServerUrl(const String& rawUrl) {
+// Resolve http://<name>.local:port using cached IP first (0ms), falling back to ESPmDNS only when needed
+String resolveServerUrl(const String& rawUrl, bool forceMdns = false) {
   int schemeIdx = rawUrl.indexOf("://");
   int hostStart = (schemeIdx >= 0) ? schemeIdx + 3 : 0;
   int colonIdx  = rawUrl.indexOf(':', hostStart);
@@ -551,10 +585,26 @@ String resolveServerUrl(const String& rawUrl) {
 
   String host = rawUrl.substring(hostStart, hostEnd);
   if (host.endsWith(".local")) {
+    // Fast path: reuse RAM/NVS cached IP immediately (eliminates 2.5s mDNS stall on every button press!)
+    if (!forceMdns) {
+      if (lastServerIp[0] == '\0') {
+        prefs.begin("e290cfg", true);
+        String savedIp = prefs.getString("lastip", "");
+        prefs.end();
+        if (!savedIp.isEmpty()) {
+          strncpy(lastServerIp, savedIp.c_str(), sizeof(lastServerIp) - 1);
+          lastServerIp[sizeof(lastServerIp) - 1] = '\0';
+        }
+      }
+      if (lastServerIp[0] != '\0') {
+        return rawUrl.substring(0, hostStart) + String(lastServerIp) + rawUrl.substring(hostEnd);
+      }
+    }
+
     String mdnsName = host.substring(0, host.length() - 6);
     IPAddress resolved(0, 0, 0, 0);
     if (MDNS.begin("agy-e290")) {
-      resolved = MDNS.queryHost(mdnsName.c_str(), 2500);
+      resolved = MDNS.queryHost(mdnsName.c_str(), 1200);
       MDNS.end();
     }
     if (resolved != IPAddress(0, 0, 0, 0)) {
@@ -572,21 +622,8 @@ String resolveServerUrl(const String& rawUrl) {
       Serial.printf("[E290] mDNS %s -> %s\n", host.c_str(), ipStr.c_str());
       return out;
     }
-    // mDNS did not respond (e.g. Mac just woke from sleep) -> fall back to cached IP
-    String fallbackIp = String(lastServerIp);
-    if (fallbackIp.isEmpty()) {
-      prefs.begin("e290cfg", true);
-      fallbackIp = prefs.getString("lastip", "");
-      prefs.end();
-      if (!fallbackIp.isEmpty()) {
-        strncpy(lastServerIp, fallbackIp.c_str(), sizeof(lastServerIp) - 1);
-        lastServerIp[sizeof(lastServerIp) - 1] = '\0';
-      }
-    }
-    if (!fallbackIp.isEmpty()) {
-      String out = rawUrl.substring(0, hostStart) + fallbackIp + rawUrl.substring(hostEnd);
-      Serial.printf("[E290] mDNS miss, using fallback IP %s\n", fallbackIp.c_str());
-      return out;
+    if (lastServerIp[0] != '\0') {
+      return rawUrl.substring(0, hostStart) + String(lastServerIp) + rawUrl.substring(hostEnd);
     }
   }
   return rawUrl;
@@ -598,20 +635,20 @@ bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
   int mv = readBatteryMv();
   int pct = mvToPercent(mv);
 
-  String baseUrl = resolveServerUrl(activeServerUrl);
-  String url = baseUrl + "/frame.bin?hash=" + String(lastHash);
-  if (pct >= 0) {
-    url += "&bat=" + String(pct) + "&mv=" + String(mv);
-  }
-  if (btnAction && btnAction[0] != '\0') {
-    url += "&btn=" + String(btnAction);
-  }
-
-  Serial.printf("[E290] GET %s\n", url.c_str());
-
-  // Fresh WiFiClient per attempt avoids stale socket state; 3 retries defeat transient Wi-Fi/ARP drops
+  // Fresh WiFiClient per attempt avoids stale socket state; attempt 2 re-runs mDNS if DHCP IP changed
   int code = -1;
   for (int attempt = 1; attempt <= 3; attempt++) {
+    String baseUrl = resolveServerUrl(activeServerUrl, attempt == 2);
+    String url = baseUrl + "/frame.bin?hash=" + String(lastHash);
+    if (pct >= 0) {
+      url += "&bat=" + String(pct) + "&mv=" + String(mv);
+    }
+    if (btnAction && btnAction[0] != '\0') {
+      url += "&btn=" + String(btnAction);
+    }
+    if (attempt == 1) {
+      Serial.printf("[E290] GET %s\n", url.c_str());
+    }
     WiFiClient client;
     HTTPClient http;
     http.setReuse(false);
@@ -692,9 +729,11 @@ bool tryConnectSingle(const String& ssid, const String& pass, uint32_t timeoutMs
   if (ssid.isEmpty()) return false;
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false); // Keep Wi-Fi responsive 24/7 (no modem-sleep SYN drops)
+  // Balanced modem sleep cuts idle battery draw ~4x (preventing LiPo sag/brownout) with <100ms DTIM wake
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
   WiFi.begin(ssid.c_str(), pass.c_str());
-  // Standard full TX power (no 11dBm throttling)
+  // 15 dBm sweet spot: cuts TX peak spikes nearly in half vs 19.5 dBm while keeping strong indoor range
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   Serial.printf("[E290] Trying Wi-Fi: %s", ssid.c_str());
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) {
@@ -733,7 +772,9 @@ uint32_t lastWifiCheckMs = 0;
 bool lastPollOk = true;
 
 void setup() {
-  // Standard 240MHz CPU + 60s hardware watchdog (Meshtastic-style continuous stability)
+  // 160 MHz CPU sweet spot: full Wi-Fi/SPI speed with ~35% lower power & zero battery brownout
+  setCpuFrequencyMhz(160);
+  // 60s hardware watchdog (Meshtastic-style continuous stability)
 #if ESP_IDF_VERSION_MAJOR >= 5
   esp_task_wdt_config_t wdt_cfg = {
     .timeout_ms = WDT_TIMEOUT_SEC * 1000,

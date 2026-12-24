@@ -505,7 +505,10 @@ class E290Handler(BaseHTTPRequestHandler):
 
                 client_hash = qs.get("hash", [""])[0]
                 sleep_sec = str(int(STATE.get("sleep_seconds", 300)))
-                refresh_mode = STATE.get("refresh_mode", "full")
+                refresh_mode = STATE.get("refresh_mode", "auto")
+                # Force clean full refresh on mode switches, manual P refresh, or photo mode to eliminate ghosting
+                if btn in ("c", "p") or STATE.get("mode") == "image":
+                    refresh_mode = "full"
 
             headers = {
                 "X-Frame-Hash": fhash,
