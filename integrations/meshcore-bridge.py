@@ -22,6 +22,7 @@ import asyncio
 import json
 import sys
 import threading
+import time
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -90,9 +91,18 @@ def start_tx_server(
                 if not text:
                     self._json(400, {"ok": False, "error": "Empty text"})
                     return
-                fut = asyncio.run_coroutine_threadsafe(mc.commands.send_chan_msg(ch_idx, text), loop)
-                fut.result(timeout=8)
-                print(f"[MeshCore Bridge] TX sent (ch={ch_idx}): {text}", flush=True)
+                fut = asyncio.run_coroutine_threadsafe(
+                    mc.commands.send_chan_msg(ch_idx, text, timestamp=int(time.time())),
+                    loop,
+                )
+                res = fut.result(timeout=8)
+                res_type = getattr(res, "type", None)
+                if str(res_type).endswith("ERROR"):
+                    err_msg = str(getattr(res, "payload", res))
+                    print(f"[MeshCore Bridge] TX rejected by radio: {err_msg}", file=sys.stderr, flush=True)
+                    self._json(500, {"ok": False, "error": err_msg})
+                    return
+                print(f"[MeshCore Bridge] TX sent (ch={ch_idx}, res={res_type}): {text}", flush=True)
                 threading.Thread(
                     target=post_to_e290,
                     args=(server_url, "Me (Desktop)", channel_label, text, "TX"),
@@ -117,6 +127,14 @@ async def run_bridge(args: argparse.Namespace) -> None:
 
     print(f"[MeshCore Bridge] Connecting via USB serial ({args.port} @ {args.baud})...", flush=True)
     mc = await MeshCore.create_serial(args.port, args.baud)
+    app = await mc.commands.send_appstart()
+    await mc.commands.set_time(int(time.time()))
+    info = getattr(app, "payload", None) or {}
+    print(
+        f"[MeshCore Bridge] Ready: {info.get('name', '?')} "
+        f"({info.get('radio_freq', '?')} MHz, BW {info.get('radio_bw', '?')}, SF{info.get('radio_sf', '?')})",
+        flush=True,
+    )
     loop = asyncio.get_running_loop()
 
     def handle_msg(event) -> None:
