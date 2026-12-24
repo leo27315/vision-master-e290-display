@@ -15,10 +15,11 @@ Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an
 
 ---
 
-## Why This Project? (`v2.2`)
+## Why This Project? (`v2.3`)
 
 Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life:
 
+- **Hot-Plug Dual-Protocol LoRa Auto-Bridge & Multi-Message Chat Stream (`v2.3`)**: Run `integrations/lora-auto-bridge.py` as a resident background daemon — automatically detects & bridges both **Meshtastic** and **MeshCore / WhisperOS** USB nodes within 3 seconds on hot-plug (safely ignoring standalone-UI boards or busy WebSerial ports), renders the **latest 3 messages as a chronological E-Ink chat stream**, displays a live USB status light in Web Studio, and lets you choose between **Stay-Resident** or **Auto-Return** (`30s–5m`) pop-ups.
 - **On-Device 16-Slot Offline Flash Album (`LittleFS`, `v2.2`)**: Store up to **16 full 296×128 frames** (QR codes, photos, parking/camping cards, away badges) permanently in E290's built-in Flash. Flip through them **anywhere with zero Wi-Fi** by pressing `P` (or long-press `P` anytime!).
 - **BLE Presence Auto-Away Badge (`v2.2`)**: Built-in ESP32-S3 BLE scanner detects your smartwatch, fitness band, or BLE beacon — automatically switches your desk E290 to your custom **Away / DND badge** (Album Slot `#0`) when you walk away, and restores your live dashboard the moment you return!
 - **Pixel-Diff Adaptive Anti-Ghosting Refresh**: Compares consecutive 1-bit frames on-chip — small updates (`<12%` changed, e.g. Pomodoro timer ticks or clock) use **~0.5s flicker-free partial refresh**, while page switches / large changes automatically trigger a **crisp full refresh** (plus a full clean pass every 4 partial updates) for **zero ghosting**.
@@ -128,13 +129,15 @@ curl -X POST http://localhost:8790/api/hook \
 | **`RST`** | `EN` | Hardware reset | — |
 
 ### Optional Two-Way Serial Bridges (Meshtastic / MeshCore)
-Display incoming messages from a USB-connected node on your E290 and send replies directly from the Web Control Studio (`http://localhost:8790`):
+Display incoming messages from a USB-connected node on your E290 (with a 3-message chronological E-Ink chat stream) and send replies directly from the Web Control Studio (`http://localhost:8790`):
 ```bash
-# Meshtastic USB node -> E290 (pip install meshtastic pypubsub)
-python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+# Recommended: Resident Hot-Plug Auto-Bridge (auto-detects Meshtastic & MeshCore/WhisperOS!)
+pip3 install pyserial meshtastic pypubsub meshcore
+python3 integrations/lora-auto-bridge.py --server http://127.0.0.1:8790
 
-# MeshCore / WhisperOS USB node -> E290 (pip install meshcore)
-python3 integrations/meshcore-bridge.py --port /dev/cu.usbmodem2101
+# Or run single-protocol bridges individually:
+python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+python3 integrations/meshcore-bridge.py --port /dev/cu.usbserial-0001
 ```
 
 ---

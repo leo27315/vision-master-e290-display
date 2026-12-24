@@ -72,10 +72,12 @@ DEFAULT_STATE: dict[str, Any] = {
     "meshtastic": {
         "sender": "Waiting...",
         "channel": "Private",
-        "text": "运行 integrations/meshtastic-bridge.py 即可自动同步消息上屏。",
+        "text": "运行 integrations/lora-auto-bridge.py 即可热插拔自动同步消息上屏。",
         "snr": "",
         "rx_time": "",
+        "history": [],
     },
+    "mesh_auto_return_sec": 0,
     "sleep_seconds": 300,
     "refresh_mode": "auto",
     "rotate_180": True,
@@ -111,6 +113,8 @@ def load_state() -> dict[str, Any]:
 
 
 STATE: dict[str, Any] = load_state()
+MESH_RETURN_MODE: str | None = None
+MESH_RETURN_DEADLINE: float = 0.0
 
 
 def save_state() -> None:
@@ -482,11 +486,24 @@ HTML_UI = """<!doctype html>
         <button style="margin:0" onclick="addTodo()">添加并上屏</button>
       </div>
       <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
-      <h2>◈ Meshtastic 双向发信（经由电脑 USB 节点）</h2>
+      <h2>◈ LoRa 双向发信（Meshtastic / WhisperOS 热插拔）</h2>
+      <div id="bridge_badge" style="font-size:12px;color:var(--muted);margin-bottom:8px">⏳ 正在检测 USB 桥接状态…</div>
       <div class="row">
-        <input id="mesh_tx" placeholder="输入要通过 R1 发出的消息回车发送…" style="flex:1" onkeydown="if(event.key==='Enter')sendMesh()" />
+        <input id="mesh_tx" placeholder="输入要通过 USB LoRa 节点发出的消息回车发送…" style="flex:1" onkeydown="if(event.key==='Enter')sendMesh()" />
         <button class="ok" style="margin:0" onclick="sendMesh()">发送 LoRa</button>
       </div>
+      <div class="row" style="margin-top:8px">
+        <span style="font-size:12px;color:var(--muted)">来消息上屏策略</span>
+        <select id="mesh_return_sec" style="flex:1" onchange="saveMeshReturn()">
+          <option value="0">长驻留（一直停在消息页，不自动切回）</option>
+          <option value="30">弹窗 30 秒后自动切回原页面</option>
+          <option value="60">弹窗 60 秒后自动切回原页面</option>
+          <option value="120">弹窗 2 分钟后自动切回原页面</option>
+          <option value="300">弹窗 5 分钟后自动切回原页面</option>
+        </select>
+        <button class="sec" style="margin:0" onclick="clearMeshHistory()" title="清空聊天流记录">清空记录</button>
+      </div>
+      <div id="mesh_hist" style="margin-top:8px;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px"></div>
     </div>
 
     <!-- 3. AI Note + Calendar/Mail -->
@@ -671,6 +688,13 @@ async function refreshAll(){
     document.getElementById('night_start').value = s.night_start || '00:00';
     document.getElementById('night_end').value = s.night_end || '07:30';
     document.getElementById('mac_lock_on').checked = !!s.mac_lock_away;
+    const mrs = document.getElementById('mesh_return_sec');
+    if(mrs && !mrs.matches(':focus')) mrs.value = String(s.mesh_auto_return_sec ?? 0);
+    const mh = document.getElementById('mesh_hist');
+    if(mh){
+      const hist = (s.meshtastic && Array.isArray(s.meshtastic.history)) ? s.meshtastic.history.slice(-5) : [];
+      mh.innerHTML = hist.map(m=>`<div style="padding:4px 8px;background:rgba(255,255,255,.04);border-radius:6px"><span style="color:var(--fg)"><b>${(m.sender||'Node').replace(/</g,'&lt;')}</b></span> <span style="opacity:.65">[${(m.channel||'Mesh').replace(/</g,'&lt;')} ${(m.rx_time||'').replace(/</g,'&lt;')}]</span>: ${(m.text||'').replace(/</g,'&lt;')}</div>`).join('');
+    }
     if(Array.isArray(s.items)){ todoItems = s.items.slice(); renderTodoUI(); }
     document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.m === s.mode));
     const e = s.e290 || {};
@@ -691,6 +715,22 @@ async function refreshAll(){
     } else {
       dot.className = 'dot off';
       document.getElementById('t_online').textContent = d.ip ? `休眠/离线 (${d.ip})` : '等待设备连接';
+    }
+  } catch(err){}
+
+  try {
+    const br = await fetch('/api/bridge_status');
+    const b = await br.json();
+    const el = document.getElementById('bridge_badge');
+    if(el){
+      if(!b.running){
+        el.innerHTML = '⚪ 桥接服务未运行（运行 <code>integrations/lora-auto-bridge.py</code>）';
+      } else if(b.connected){
+        const proto = b.protocol === 'meshcore' ? 'WhisperOS' : 'Meshtastic';
+        el.innerHTML = `<span style="color:#4ade80">🟢 已自动连接 ${proto}</span> · <b>${(b.node||'Node').replace(/</g,'&lt;')}</b> (${(b.detail||b.port||'').replace(/</g,'&lt;')})`;
+      } else {
+        el.innerHTML = '<span style="color:#fbbf24">🟡 常驻热插拔待机中</span> · 插入 RAK / V3 / GAT562 自动识别连接';
+      }
     }
   } catch(err){}
 }
@@ -795,7 +835,18 @@ async function sendMesh(){
   const r = await fetch('/api/meshtastic_send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})});
   const j = await r.json();
   if(r.ok && j.ok){ inp.value=''; showToast('已通过 USB 节点发出 LoRa 消息'); setTimeout(refreshAll, 300); }
-  else { alert('发送失败（请确认 meshtastic-bridge.py 已启动）: ' + (j.error || r.status)); }
+  else { alert('发送失败: ' + (j.error || r.status)); }
+}
+
+async function saveMeshReturn(){
+  const sec = parseInt(document.getElementById('mesh_return_sec').value || '0', 10);
+  const r = await fetch('/api/push', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mesh_auto_return_sec: sec})});
+  if(r.ok){ showToast(sec > 0 ? `已设为来消息弹窗 ${sec} 秒后自动切回` : '已设为来消息长驻留（不自动切回）'); }
+}
+
+async function clearMeshHistory(){
+  const r = await fetch('/api/meshtastic_clear', {method:'POST'});
+  if(r.ok){ showToast('已清空 LoRa 对话记录'); setTimeout(refreshAll, 250); }
 }
 
 async function pushOta(){
@@ -935,6 +986,17 @@ class E290Handler(BaseHTTPRequestHandler):
                 .encode("utf-8")
             )
             self._send(200, html, "text/html; charset=utf-8")
+            return
+
+        if path == "/api/bridge_status":
+            bridge_url = os.environ.get("E290_MESH_BRIDGE_URL", "http://127.0.0.1:8791").rstrip("/")
+            try:
+                with urllib.request.urlopen(f"{bridge_url}/health", timeout=0.8) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                info["running"] = True
+                self._send(200, json.dumps(info, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            except Exception:
+                self._send(200, json.dumps({"running": False, "connected": False, "protocol": "none"}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if path == "/api/device_info":
@@ -1094,6 +1156,7 @@ class E290Handler(BaseHTTPRequestHandler):
         self._send(404, b"Not Found", "text/plain")
 
     def do_POST(self) -> None:
+        global MESH_RETURN_MODE, MESH_RETURN_DEADLINE
         parsed = urllib.parse.urlparse(self.path)
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length > 0 else b""
@@ -1116,11 +1179,13 @@ class E290Handler(BaseHTTPRequestHandler):
                     "mode", "title", "status", "body", "footer", "items", "lines", "badge",
                     "city", "note", "ics_url", "mail_page", "mail_index", "sleep_seconds", "refresh_mode",
                     "rotate_180", "github_repo", "night_sleep_enabled", "night_start", "night_end",
-                    "mac_lock_away", "mac_away_slot",
+                    "mac_lock_away", "mac_away_slot", "mesh_auto_return_sec",
                 )
                 for key in allowed:
                     if key in body:
                         STATE[key] = body[key]
+                if "mode" in body or int(STATE.get("mesh_auto_return_sec", 0)) <= 0:
+                    MESH_RETURN_DEADLINE = 0.0
                 if body.get("mode") == "daily":
                     apple_calendar.fetch_apple_calendar(ttl_seconds=60, ics_url_override=str(STATE.get("ics_url", "")))
                 if body.get("mode") == "mail" and "mail_index" not in body:
@@ -1158,20 +1223,54 @@ class E290Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw.decode("utf-8")) if raw else {}
                 with LOCK:
                     prev_mode = STATE.get("mode")
+                    if prev_mode and prev_mode != "meshtastic":
+                        MESH_RETURN_MODE = prev_mode
                     STATE["mode"] = "meshtastic"
-                    STATE["meshtastic"] = {
+                    entry = {
                         "sender": str(body.get("sender") or "Unknown"),
                         "channel": str(body.get("channel") or "Mesh"),
                         "text": str(body.get("text") or ""),
                         "snr": str(body.get("snr") or ""),
                         "rx_time": str(body.get("rx_time") or datetime.now().strftime("%H:%M")),
                     }
+                    old_hist = STATE.get("meshtastic", {}).get("history")
+                    hist = list(old_hist) if isinstance(old_hist, list) else []
+                    # Seed previous single message into history on first upgrade if non-placeholder
+                    if not hist and STATE.get("meshtastic", {}).get("sender") not in (None, "", "Waiting..."):
+                        prev_m = STATE["meshtastic"]
+                        if prev_m.get("text"):
+                            hist.append({k: prev_m.get(k, "") for k in ("sender", "channel", "text", "snr", "rx_time")})
+                    if entry["text"]:
+                        hist.append(entry)
+                    hist = hist[-10:]
+                    STATE["meshtastic"] = {**entry, "history": hist}
+                    ret_sec = int(STATE.get("mesh_auto_return_sec", 0))
+                    if ret_sec > 0 and MESH_RETURN_MODE:
+                        MESH_RETURN_DEADLINE = time.time() + ret_sec
+                    else:
+                        MESH_RETURN_DEADLINE = 0.0
                     frame, fhash = render_current_state()
                     mode_changed = prev_mode != "meshtastic"
                 threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, mode_changed), daemon=True).start()
                 self._send(200, json.dumps({"ok": True, "frame_hash": fhash}, ensure_ascii=False).encode(), "application/json")
             except Exception as exc:
                 self._send(400, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/meshtastic_clear":
+            with LOCK:
+                STATE["meshtastic"] = {
+                    "sender": "Waiting...",
+                    "channel": "Private",
+                    "text": "对话记录已清空，等待新消息上屏。",
+                    "snr": "",
+                    "rx_time": datetime.now().strftime("%H:%M"),
+                    "history": [],
+                }
+                frame, fhash = render_current_state()
+            if STATE.get("mode") == "meshtastic":
+                threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, True), daemon=True).start()
+            self._send(200, json.dumps({"ok": True, "frame_hash": fhash}).encode(), "application/json")
             return
 
         if parsed.path == "/api/meshtastic_send":
@@ -1191,9 +1290,17 @@ class E290Handler(BaseHTTPRequestHandler):
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     res = resp.read()
-                self._send(200, res, "application/json")
+                self._send(200, res, "application/json; charset=utf-8")
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read()
+                try:
+                    j = json.loads(err_body.decode("utf-8"))
+                    msg = j.get("error") or str(exc)
+                except Exception:
+                    msg = str(exc)
+                self._send(exc.code, json.dumps({"ok": False, "error": msg}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             except Exception as exc:
-                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if parsed.path == "/api/album/save":
@@ -1218,9 +1325,17 @@ class E290Handler(BaseHTTPRequestHandler):
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     res = resp.read()
-                self._send(200, res, "application/json")
+                self._send(200, res, "application/json; charset=utf-8")
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read()
+                try:
+                    j = json.loads(err_body.decode("utf-8"))
+                    msg = j.get("error") or str(exc)
+                except Exception:
+                    msg = str(exc)
+                self._send(exc.code, json.dumps({"ok": False, "error": msg}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             except Exception as exc:
-                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             return
 
         if parsed.path in ("/api/album/show", "/api/album/delete"):
@@ -1449,10 +1564,30 @@ def _mac_lock_watcher() -> None:
                 _notify_e290_live_push(frame, fhash, force_full=True)
 
 
+def _mesh_auto_return_watcher() -> None:
+    """Restore previous E290 screen mode after a timed LoRa pop-up expires."""
+    global MESH_RETURN_DEADLINE
+    while True:
+        time.sleep(2)
+        if MESH_RETURN_DEADLINE <= 0 or time.time() < MESH_RETURN_DEADLINE:
+            continue
+        frame = None
+        fhash = ""
+        with LOCK:
+            if MESH_RETURN_DEADLINE > 0 and time.time() >= MESH_RETURN_DEADLINE:
+                MESH_RETURN_DEADLINE = 0.0
+                if STATE.get("mode") == "meshtastic" and MESH_RETURN_MODE:
+                    STATE["mode"] = MESH_RETURN_MODE
+                    frame, fhash = render_current_state()
+        if frame is not None:
+            _notify_e290_live_push(frame, fhash, force_full=True)
+
+
 def main() -> None:
     port = int(os.environ.get("E290_PORT", "8790"))
     threading.Thread(target=_background_cache_warmer, daemon=True).start()
     threading.Thread(target=_mac_lock_watcher, daemon=True).start()
+    threading.Thread(target=_mesh_auto_return_watcher, daemon=True).start()
     with LOCK:
         if not LATEST_BIN.exists():
             render_current_state()

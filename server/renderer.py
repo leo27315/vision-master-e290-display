@@ -646,15 +646,28 @@ def render_meshtastic(
     f_hdr = _load_font(12, bold=True)
     f_meta = _load_font(11, bold=True)
     f_body = _load_font(14, bold=False)
+    f_chat = _load_font(13, bold=False)
+    f_old = _load_font(11, bold=False)
     f_xs = _load_font(10, bold=False)
 
     m = mesh or {}
-    channel = str(m.get("channel") or "Private")
-    sender = str(m.get("sender") or "Waiting...")
-    text = str(m.get("text") or "未收到新消息，启动 meshtastic-bridge.py 自动同步上屏。")
-    snr = str(m.get("snr") or "")
-    rx_time = str(m.get("rx_time") or datetime.now().strftime("%H:%M"))
+    raw_hist = m.get("history")
+    history: list[dict] = [h for h in raw_hist if isinstance(h, dict) and h.get("text")] if isinstance(raw_hist, list) else []
 
+    if not history:
+        channel = str(m.get("channel") or "Private")
+        sender = str(m.get("sender") or "Waiting...")
+        text = str(m.get("text") or "未收到新消息，运行 lora-auto-bridge.py 热插拔自动同步。")
+        snr = str(m.get("snr") or "")
+        rx_time = str(m.get("rx_time") or datetime.now().strftime("%H:%M"))
+        history = [{"sender": sender, "channel": channel, "text": text, "snr": snr, "rx_time": rx_time}]
+
+    latest = history[-1]
+    channel = str(latest.get("channel") or m.get("channel") or "Private")
+    rx_time = str(latest.get("rx_time") or datetime.now().strftime("%H:%M"))
+    snr = str(latest.get("snr") or "")
+
+    # Header bar
     draw.rectangle([0, 0, WIDTH - 1, 22], fill=0)
     draw.polygon([(12, 5), (17, 10), (12, 15), (7, 10)], outline=255, fill=255)
     draw.text((22, 4), _truncate(draw, f"MESH · {channel}", f_hdr, 185), fill=255, font=f_hdr)
@@ -667,18 +680,73 @@ def render_meshtastic(
     tw = _text_width(draw, rx_time, f_xs)
     draw.text((right_x - tw, 6), rx_time, fill=255, font=f_xs)
 
-    meta_line = f"From: {sender}" + (f"  ·  SNR {snr}" if snr else "")
-    draw.text((8, 26), _truncate(draw, meta_line, f_meta, WIDTH - 16), fill=0, font=f_meta)
-    draw.line([(6, 42), (WIDTH - 7, 42)], fill=0, width=1)
+    def _draw_dotted_rule(y_pos: int) -> None:
+        for x in range(8, WIDTH - 8, 4):
+            draw.point((x, y_pos), fill=0)
 
-    lines = _wrap_text(draw, text, f_body, max_width=WIDTH - 16, max_lines=3)
-    y = 48
-    for ln in lines:
-        draw.text((8, y), ln, fill=0, font=f_body)
-        y += 20
+    if len(history) == 1:
+        sender = str(latest.get("sender") or "Waiting...")
+        text = str(latest.get("text") or "")
+        meta_line = f"From: {sender}" + (f"  ·  {snr}" if snr else "")
+        draw.text((8, 26), _truncate(draw, meta_line, f_meta, WIDTH - 16), fill=0, font=f_meta)
+        draw.line([(6, 42), (WIDTH - 7, 42)], fill=0, width=1)
+
+        lines = _wrap_text(draw, text, f_body, max_width=WIDTH - 16, max_lines=3)
+        y = 48
+        for ln in lines:
+            draw.text((8, y), ln, fill=0, font=f_body)
+            y += 20
+    else:
+        # Multi-message chat stream: up to 2 older compact lines + highlighted newest message (2 lines)
+        recent = history[-3:]
+        older = recent[:-1]
+        if len(older) == 1:
+            # 2-message layout: give older message a neat 2-row block (y=26..56), newest gets y=63..110
+            o = older[0]
+            o_time = str(o.get("rx_time") or "")
+            o_sender = str(o.get("sender") or "Node")
+            o_text = str(o.get("text") or "").replace("\n", " ")
+            draw.text((8, 26), _truncate(draw, f"{o_sender}:", f_meta, 180), fill=0, font=f_meta)
+            if o_time:
+                otw = _text_width(draw, o_time, f_xs)
+                draw.text((WIDTH - 8 - otw, 27), o_time, fill=0, font=f_xs)
+            draw.text((8, 41), _truncate(draw, o_text, f_old, WIDTH - 16), fill=0, font=f_old)
+            _draw_dotted_rule(58)
+            newest_y = 63
+        else:
+            # 3-message layout: 2 compact chronological rows (y=26, y=45) + highlighted newest (y=67..110)
+            y = 26
+            for idx, o in enumerate(older):
+                o_time = str(o.get("rx_time") or "")
+                o_sender = str(o.get("sender") or "Node")
+                o_text = str(o.get("text") or "").replace("\n", " ")
+                # Shorten long sender prefix in compact history line
+                short_s = o_sender[:10]
+                prefix = f"{o_time} " if o_time else ""
+                row_txt = f"{prefix}{short_s}: {o_text}"
+                draw.text((8, y), _truncate(draw, row_txt, f_old, WIDTH - 16), fill=0, font=f_old)
+                if idx == 0:
+                    _draw_dotted_rule(y + 15)
+                y += 19
+            draw.line([(6, 63), (WIDTH - 7, 63)], fill=0, width=1)
+            newest_y = 67
+
+        # Highlighted newest message with solid left accent bar
+        draw.rectangle([6, newest_y, 9, 108], fill=0)
+        n_sender = str(latest.get("sender") or "Node")
+        n_snr = str(latest.get("snr") or "")
+        n_meta = f"{n_sender}" + (f" · {n_snr}" if n_snr else "")
+        draw.text((14, newest_y), _truncate(draw, n_meta, f_meta, WIDTH - 22), fill=0, font=f_meta)
+
+        n_lines = _wrap_text(draw, str(latest.get("text") or ""), f_chat, max_width=WIDTH - 22, max_lines=2)
+        ny = newest_y + 15
+        for ln in n_lines:
+            draw.text((14, ny), ln, fill=0, font=f_chat)
+            ny += 15
 
     draw.line([(6, 112), (WIDTH - 7, 112)], fill=0, width=1)
-    draw.text((8, 115), "Meshtastic Bridge · C: 切屏", fill=0, font=f_xs)
+    cnt_txt = f" · 最近 {min(len(history), 3)}/{len(history)} 条" if len(history) > 1 else ""
+    draw.text((8, 115), _truncate(draw, f"LoRa Bridge{cnt_txt} · C: 切屏", f_xs, WIDTH - 16), fill=0, font=f_xs)
     return to_mono_image(img, dither=False)
 
 

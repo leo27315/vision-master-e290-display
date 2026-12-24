@@ -12,8 +12,9 @@
 | :---: | :---: | :---: | :---: |
 | ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![AI Hook](docs/images/card-ai-hook.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
-## v2.2 核心特性
+## v2.3 核心特性
 
+- **双协议 USB 热插拔自动桥接 & 多条聊天流上屏（`v2.3`）**：常驻运行 `integrations/lora-auto-bridge.py` —— 插入 **Meshtastic**（RAK4631 / GAT562 等）或 **MeshCore / WhisperOS**（Heltec V3 / T-114 等）USB 节点 **3 秒自动识别连接**，拔掉安静待机不报错，礼让 Chrome WebSerial 与独立触屏设备；E290 屏幕升级为**最近 3 条多消息对话流**（底部高亮最新消息），Web Studio 实时显示绿灯连接状态，支持自由选择**来消息长驻留**或 **30秒~5分钟自动切回原页面**！
 - **机身 16 张本地离线相册（`LittleFS`）**：把挪车牌、二维码、露营应急卡、照片、离开铭牌直接存进 E290 机身 1.5MB Flash，**断网外出按 `P` 键（或在任何时候长按 `P` > 0.9s）零网络秒翻本地相册**！
 - **BLE 蓝牙接近感应自动切「离开 / 勿扰」铭牌**：内置 ESP32-S3 低功耗蓝牙扫描（可在 Web Studio 一键扫描选择你的手表/手环/信标），离开工位约 90 秒自动切到指定离线铭牌（默认 `#0` 号槽），回到桌前自动恢复实时看板！
 - **像素级自适应防残影刷新**：ESP32 端实时比对前后帧差异——同页小变化（`<12%`，如番茄钟/时钟跳动）走 **~0.5 秒无闪局刷**；换页或大面积变化自动执行**干净全刷**（且每 4 次局刷自动穿插 1 次全刷），彻底告别局部残影。
@@ -61,13 +62,15 @@
 | **`RST`** | `EN` | 硬件复位 | — |
 
 ### 可选扩展：USB 串口桌面消息桥接（Meshtastic / MeshCore）
-将插在电脑上的第三方节点收到的文字同步到 E290，并支持在网页控制台（`http://localhost:8790`）直接回复：
+将插在电脑上的第三方节点收到的文字同步到 E290（支持同屏显示最近 3 条对话流），并支持在网页控制台（`http://localhost:8790`）直接回复：
 ```bash
-# Meshtastic 双向桥接 (pip install meshtastic pypubsub)
-python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+# 推荐：常驻双协议热插拔自动桥接（自动识别 Meshtastic 与 MeshCore/WhisperOS）
+pip3 install pyserial meshtastic pypubsub meshcore
+python3 integrations/lora-auto-bridge.py --server http://127.0.0.1:8790
 
-# MeshCore / WhisperOS 双向桥接 (pip install meshcore)
-python3 integrations/meshcore-bridge.py --port /dev/cu.usbmodem2101
+# 或单独运行单协议桥接：
+python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+python3 integrations/meshcore-bridge.py --port /dev/cu.usbserial-0001
 ```
 
 ---
