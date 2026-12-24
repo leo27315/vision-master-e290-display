@@ -478,6 +478,12 @@ HTML_UI = """<!doctype html>
         <input id="todo_new" placeholder="输入新待办回车添加…" style="flex:1" onkeydown="if(event.key==='Enter')addTodo()" />
         <button style="margin:0" onclick="addTodo()">添加并上屏</button>
       </div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
+      <h2>◈ Meshtastic 双向发信（经由电脑 USB 节点）</h2>
+      <div class="row">
+        <input id="mesh_tx" placeholder="输入要通过 R1 发出的消息回车发送…" style="flex:1" onkeydown="if(event.key==='Enter')sendMesh()" />
+        <button class="ok" style="margin:0" onclick="sendMesh()">发送 LoRa</button>
+      </div>
     </div>
 
     <!-- 3. AI Note + Calendar/Mail -->
@@ -725,6 +731,16 @@ async function pushImage(){
   const buf = await f.arrayBuffer();
   const r = await fetch('/api/upload', {method:'POST', body:buf});
   if(r.ok){ showToast('抖动图片已上屏'); setTimeout(refreshAll, 300); }
+}
+
+async function sendMesh(){
+  const inp = document.getElementById('mesh_tx');
+  const text = inp.value.trim();
+  if(!text) return;
+  const r = await fetch('/api/meshtastic_send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})});
+  const j = await r.json();
+  if(r.ok && j.ok){ inp.value=''; showToast('已通过 USB 节点发出 LoRa 消息'); setTimeout(refreshAll, 300); }
+  else { alert('发送失败（请确认 meshtastic-bridge.py 已启动）: ' + (j.error || r.status)); }
 }
 
 async function pushOta(){
@@ -1000,6 +1016,28 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": True, "frame_hash": fhash}, ensure_ascii=False).encode(), "application/json")
             except Exception as exc:
                 self._send(400, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/meshtastic_send":
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                text = str(body.get("text") or "").strip()
+                ch_idx = int(body.get("channelIndex", 0))
+                if not text:
+                    self._send(400, json.dumps({"ok": False, "error": "empty text"}).encode(), "application/json")
+                    return
+                bridge_url = os.environ.get("E290_MESH_BRIDGE_URL", "http://127.0.0.1:8791").rstrip("/")
+                req = urllib.request.Request(
+                    f"{bridge_url}/send",
+                    data=json.dumps({"text": text, "channelIndex": ch_idx}, ensure_ascii=False).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
             return
 
         if parsed.path == "/api/ota":

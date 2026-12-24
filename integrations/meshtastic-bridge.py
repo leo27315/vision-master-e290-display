@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Meshtastic -> Vision Master E290 Live Desktop Display Bridge.
+Meshtastic <-> Vision Master E290 Two-Way Desktop Bridge.
 
-Subscribes to incoming Meshtastic text messages over USB (or TCP) and pushes
-them straight to your E290 display server in <1 second via POST /api/meshtastic.
+1. RX: Subscribes to incoming Meshtastic text messages over USB (or TCP) and pushes
+   them straight to your E290 display server in <1 second via POST /api/meshtastic.
+2. TX: Exposes a local HTTP endpoint (default http://127.0.0.1:8791/send) so the
+   E290 Web Control Studio (or CLI) can send LoRa messages directly from your Mac/PC
+   using your USB-connected Meshtastic node (perfect for screenless RAK4631 nodes!).
 
 Requirements:
   pip install meshtastic pypubsub
@@ -18,9 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def post_to_e290(server_url: str, sender: str, channel: str, text: str, snr: str = "") -> None:
@@ -47,12 +52,65 @@ def post_to_e290(server_url: str, sender: str, channel: str, text: str, snr: str
         print(f"[Bridge] Failed to push to E290: {exc}", file=sys.stderr, flush=True)
 
 
+def start_tx_server(iface, tx_port: int, server_url: str, channel_label: str) -> None:
+    tx_lock = threading.Lock()
+
+    class TxHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _json(self, code: int, obj: dict):
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._json(200, {"ok": True, "channel": channel_label})
+                return
+            self._json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):
+            if self.path != "/send":
+                self._json(404, {"ok": False, "error": "Not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                text = str(body.get("text") or "").strip()
+                ch_idx = int(body.get("channelIndex", 0))
+                if not text:
+                    self._json(400, {"ok": False, "error": "Empty text"})
+                    return
+                with tx_lock:
+                    iface.sendText(text, channelIndex=ch_idx)
+                print(f"[Bridge] TX sent (ch={ch_idx}): {text}", flush=True)
+                threading.Thread(
+                    target=post_to_e290,
+                    args=(server_url, "Me (Mac)", channel_label, text, "TX"),
+                    daemon=True,
+                ).start()
+                self._json(200, {"ok": True, "sent": text, "channelIndex": ch_idx})
+            except Exception as exc:
+                print(f"[Bridge] TX error: {exc}", file=sys.stderr, flush=True)
+                self._json(500, {"ok": False, "error": str(exc)})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", tx_port), TxHandler)
+    print(f"[Bridge] Two-way TX API ready at http://127.0.0.1:{tx_port}/send", flush=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Bridge incoming Meshtastic messages to E290 display")
+    parser = argparse.ArgumentParser(description="Two-way Meshtastic <-> E290 desktop bridge")
     parser.add_argument("--port", default=None, help="Serial port (e.g. /dev/cu.usbmodem2101). Auto-detects if omitted.")
     parser.add_argument("--host", default=None, help="Use TCP host instead of USB serial (e.g. 192.168.1.50)")
     parser.add_argument("--server", default="http://127.0.0.1:8790", help="E290 display server base URL")
     parser.add_argument("--channel", default="Mesh", help="Label to show in E290 header")
+    parser.add_argument("--tx-port", type=int, default=8791, help="Local HTTP port for sending messages (default 8791)")
     args = parser.parse_args()
 
     try:
@@ -89,6 +147,7 @@ def main() -> None:
             print(f"[Bridge] Packet handler error: {exc}", file=sys.stderr, flush=True)
 
     pub.subscribe(on_receive, "meshtastic.receive.text")
+    start_tx_server(iface, args.tx_port, args.server, args.channel)
     print(f"[Bridge] Listening for Meshtastic messages -> {args.server}/api/meshtastic (Ctrl+C to stop)", flush=True)
 
     try:
