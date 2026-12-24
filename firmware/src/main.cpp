@@ -17,7 +17,7 @@
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
 
-#define FW_VERSION "2.2.0"
+#define FW_VERSION "2.2.1"
 
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
 static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
@@ -337,6 +337,7 @@ bool albumShow(int idx, bool forceFull = true) {
   if (got != FRAME_SIZE) return false;
   rtcAlbumIdx = (int8_t)idx;
   offlineAlbumPinned = true;
+  lastHash[0] = '\0'; // Ensure next return-to-live poll redraws instead of hitting HTTP 304
   Serial.printf("[E290] Showing offline album slot %d (%s)\n", idx, albumGetTitle(idx).c_str());
   renderFrameBuffer(forceFull);
   return true;
@@ -376,6 +377,12 @@ void ensureBleInit() {
   }
 }
 
+bool isAppleBleDevice(BLEAdvertisedDevice& dev) {
+  if (!dev.haveManufacturerData()) return false;
+  std::string md = dev.getManufacturerData();
+  return md.size() >= 2 && (uint8_t)md[0] == 0x4C && (uint8_t)md[1] == 0x00;
+}
+
 bool scanBleForTarget(int durationSec, int& outBestRssi) {
   outBestRssi = -127;
   if (cfg.bleTarget.isEmpty()) return false;
@@ -384,6 +391,7 @@ bool scanBleForTarget(int durationSec, int& outBestRssi) {
 
   String needle = cfg.bleTarget;
   needle.toLowerCase();
+  bool matchApple = (needle == "apple" || needle == "apple watch" || needle == "iphone");
 
   BLEScan* pScan = BLEDevice::getScan();
   pScan->setActiveScan(true);
@@ -398,7 +406,10 @@ bool scanBleForTarget(int durationSec, int& outBestRssi) {
     mac.toLowerCase();
     name.toLowerCase();
     int rssi = dev.getRSSI();
-    if (mac == needle || (!name.isEmpty() && name.indexOf(needle) >= 0)) {
+    bool hit = (mac == needle) ||
+               (!name.isEmpty() && name.indexOf(needle) >= 0) ||
+               (matchApple && isAppleBleDevice(dev));
+    if (hit) {
       if (rssi > outBestRssi) outBestRssi = rssi;
       if (rssi >= cfg.bleRssi) matched = true;
     }
@@ -753,6 +764,9 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
       int rssi = dev.getRSSI();
       name.replace("\"", "'");
       name.replace("\\", "");
+      if (name.isEmpty() && isAppleBleDevice(dev)) {
+        name = "Apple";
+      }
       if (name.isEmpty() && rssi < -75) continue; // Keep named devices + very close unnamed beacons
       if (!first) json += ",";
       first = false;

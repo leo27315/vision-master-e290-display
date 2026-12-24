@@ -81,6 +81,8 @@ DEFAULT_STATE: dict[str, Any] = {
     "night_sleep_enabled": False,
     "night_start": "00:00",
     "night_end": "07:30",
+    "mac_lock_away": False,
+    "mac_away_slot": 0,
     "updated_at": "",
     "frame_hash": "",
     "e290": {
@@ -594,6 +596,13 @@ HTML_UI = """<!doctype html>
         <input id="ble_slot" type="number" min="0" max="15" value="0" style="width:62px" />
         <button style="margin:0" onclick="saveBle()">保存</button>
       </div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:12px 0" />
+      <div class="row">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--fg)">
+          <input type="checkbox" id="mac_lock_on" style="width:16px;height:16px;margin:0" onchange="saveMacLock()" />
+          💻 Mac 锁屏自动切 #0 离开铭牌，解锁秒恢复（最准，适配 Apple Watch 自动解锁）
+        </label>
+      </div>
     </div>
   </div>
 </div>
@@ -656,6 +665,7 @@ async function refreshAll(){
     document.getElementById('night_on').checked = !!s.night_sleep_enabled;
     document.getElementById('night_start').value = s.night_start || '00:00';
     document.getElementById('night_end').value = s.night_end || '07:30';
+    document.getElementById('mac_lock_on').checked = !!s.mac_lock_away;
     if(Array.isArray(s.items)){ todoItems = s.items.slice(); renderTodoUI(); }
     document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.m === s.mode));
     const e = s.e290 || {};
@@ -858,6 +868,13 @@ async function scanBle(){
   });
   showToast(`扫描完成，发现 ${(j.devices||[]).length} 个设备`);
 }
+async function saveMacLock(){
+  const enabled = document.getElementById('mac_lock_on').checked;
+  const slot = parseInt(document.getElementById('ble_slot').value || '0', 10);
+  await postJson({mac_lock_away: enabled, mac_away_slot: slot});
+  showToast(enabled ? '已开启 Mac 锁屏自动切离开铭牌' : '已关闭 Mac 锁屏联动');
+}
+
 async function saveBle(){
   const payload = {
     enabled: document.getElementById('ble_on').checked,
@@ -1094,6 +1111,7 @@ class E290Handler(BaseHTTPRequestHandler):
                     "mode", "title", "status", "body", "footer", "items", "lines", "badge",
                     "city", "note", "mail_page", "mail_index", "sleep_seconds", "refresh_mode",
                     "rotate_180", "github_repo", "night_sleep_enabled", "night_start", "night_end",
+                    "mac_lock_away", "mac_away_slot",
                 )
                 for key in allowed:
                     if key in body:
@@ -1383,9 +1401,51 @@ def _background_cache_warmer() -> None:
         time.sleep(120)
 
 
+def _mac_lock_watcher() -> None:
+    """On macOS, detect screen lock/unlock every 3s and auto-switch E290 Away badge."""
+    if sys.platform != "darwin":
+        return
+    import plistlib
+    import subprocess
+    last_locked: bool | None = None
+    while True:
+        time.sleep(3)
+        if not STATE.get("mac_lock_away", False):
+            last_locked = None
+            continue
+        try:
+            out = subprocess.check_output(["ioreg", "-n", "Root", "-d1", "-a"], timeout=2)
+            info = plistlib.loads(out)
+            users = info.get("IOConsoleUsers") or []
+            locked = bool(users[0].get("CGSSessionScreenIsLocked", False)) if users else False
+        except Exception:
+            continue
+        if last_locked is None:
+            last_locked = locked
+            continue
+        if locked != last_locked:
+            last_locked = locked
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                continue
+            if locked:
+                slot = int(STATE.get("mac_away_slot", 0))
+                try:
+                    req = urllib.request.Request(f"http://{ip}/api/album/show?idx={slot}", data=b"", method="POST")
+                    with urllib.request.urlopen(req, timeout=3):
+                        pass
+                except Exception:
+                    pass
+            else:
+                with LOCK:
+                    frame, fhash = render_current_state()
+                _notify_e290_live_push(frame, fhash, force_full=True)
+
+
 def main() -> None:
     port = int(os.environ.get("E290_PORT", "8790"))
     threading.Thread(target=_background_cache_warmer, daemon=True).start()
+    threading.Thread(target=_mac_lock_watcher, daemon=True).start()
     with LOCK:
         if not LATEST_BIN.exists():
             render_current_state()
