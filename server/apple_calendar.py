@@ -11,6 +11,7 @@ from email.header import decode_header
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -69,6 +70,62 @@ def _fetch_ics_calendar(ics_url: str, max_events: int = 5) -> list[dict]:
     return [ev for _, ev in parsed[:max_events]]
 
 
+def _fetch_macos_sqlite_calendar(max_events: int = 5) -> list[dict] | None:
+    """Fast (<10ms) read-only query against macOS Calendar.sqlitedb OccurrenceCache (supports recurring events)."""
+    candidates = [
+        Path.home() / "Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb",
+        Path.home() / "Library/Calendars/Calendar.sqlitedb",
+    ]
+    db_path = next((p for p in candidates if p.exists()), None)
+    if db_path is None:
+        return None
+    APPLE_EPOCH = 978307200  # 2001-01-01 00:00:00 UTC
+    now = datetime.now()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_apple = today_start.timestamp() - APPLE_EPOCH
+    end_apple = (today_start + timedelta(days=3)).timestamp() - APPLE_EPOCH
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        rows = con.execute(
+            """
+            SELECT ci.summary, oc.occurrence_date, ci.all_day
+            FROM OccurrenceCache oc
+            JOIN CalendarItem ci ON oc.event_id = ci.ROWID
+            WHERE oc.occurrence_date >= ? AND oc.occurrence_date < ?
+            ORDER BY oc.occurrence_date ASC
+            LIMIT 60
+            """,
+            (start_apple, end_apple),
+        ).fetchall()
+    finally:
+        con.close()
+
+    events: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for summary, occ, all_day in rows:
+        title = str(summary or "").strip()
+        if not title:
+            continue
+        dt = datetime.fromtimestamp(float(occ) + APPLE_EPOCH)
+        day_diff = (dt.date() - now.date()).days
+        if day_diff < 0:
+            continue
+        if all_day:
+            t_str = "全天" if day_diff == 0 else ("明·全天" if day_diff == 1 else dt.strftime("%m/%d"))
+        else:
+            hhmm = dt.strftime("%H:%M")
+            t_str = hhmm if day_diff == 0 else (f"明{hhmm}" if day_diff == 1 else dt.strftime("%m/%d"))
+        key = (t_str, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append({"time": t_str, "title": title})
+        if len(events) >= max_events:
+            break
+    return events
+
+
 def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300) -> list[dict]:
     now = time.time()
     if now - _cal_cache["ts"] < ttl_seconds and _cal_cache["ts"] > 0:
@@ -89,7 +146,16 @@ def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300) -> list[di
         _cal_cache.update({"ts": now, "events": [], "error": "Set E290_ICS_URL on non-macOS hosts"})
         return []
 
-    # JXA script reads today & tomorrow events from Calendar.app
+    # Fast path on macOS: direct read-only SQLite OccurrenceCache (<10ms, includes recurring events)
+    try:
+        sql_events = _fetch_macos_sqlite_calendar(max_events=max_events)
+        if sql_events is not None:
+            _cal_cache.update({"ts": now, "events": sql_events, "error": None})
+            return sql_events
+    except Exception:
+        pass
+
+    # Fallback: JXA script reads today & tomorrow events from Calendar.app
     jxa = r"""
     const app = Application("Calendar");
     const now = new Date();
