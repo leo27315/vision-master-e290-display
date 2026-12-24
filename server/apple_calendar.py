@@ -126,13 +126,13 @@ def _fetch_macos_sqlite_calendar(max_events: int = 5) -> list[dict] | None:
     return events
 
 
-def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300) -> list[dict]:
+def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300, ics_url_override: str = "") -> list[dict]:
     now = time.time()
     if now - _cal_cache["ts"] < ttl_seconds and _cal_cache["ts"] > 0:
         return list(_cal_cache["events"])
 
     # Cross-platform ICS URL override (works on Linux / Docker / Windows / macOS!)
-    ics_url = os.environ.get("E290_ICS_URL", "").strip()
+    ics_url = (ics_url_override or os.environ.get("E290_ICS_URL", "")).strip()
     if ics_url:
         try:
             events = _fetch_ics_calendar(ics_url, max_events=max_events)
@@ -152,8 +152,9 @@ def fetch_apple_calendar(max_events: int = 5, ttl_seconds: int = 300) -> list[di
         if sql_events is not None:
             _cal_cache.update({"ts": now, "events": sql_events, "error": None})
             return sql_events
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"[Calendar] SQLite read skipped ({exc}); trying JXA fallback...\n")
+        sys.stderr.flush()
 
     # Fallback: JXA script reads today & tomorrow events from Calendar.app
     jxa = r"""

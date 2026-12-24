@@ -56,6 +56,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "badge": "",
     "city": "",
     "note": "",
+    "ics_url": "",
     "mail_page": 0,
     "mail_index": -1,
     "github_repo": "leo27315/vision-master-e290-display",
@@ -506,9 +507,10 @@ HTML_UI = """<!doctype html>
       <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
       <h2>☀ 日历天气 & 邮箱</h2>
       <div class="row">
-        <input id="daily_city" placeholder="城市(留空自动)" style="flex:1" />
+        <input id="daily_city" placeholder="城市(如 Xian，留空自动)" style="flex:1" />
         <input id="daily_note" placeholder="底部备注(可选)" style="flex:1" />
       </div>
+      <input id="daily_ics" placeholder="可选：iCloud/Google 日历 .ics 链接（留空读本机苹果日历）" style="margin-top:6px" />
       <div class="row">
         <button class="sec" onclick="pushDaily()">切日历天气</button>
         <button class="sec" onclick="pushMail()">切未读邮件</button>
@@ -662,6 +664,9 @@ async function refreshAll(){
     document.getElementById('t_mode').textContent = s.mode;
     document.getElementById('sleep_sec').value = s.sleep_seconds;
     document.getElementById('gh_repo').value = s.github_repo || 'leo27315/vision-master-e290-display';
+    if(!document.getElementById('daily_city').matches(':focus')) document.getElementById('daily_city').value = s.city || '';
+    if(!document.getElementById('daily_note').matches(':focus')) document.getElementById('daily_note').value = s.note || '';
+    if(!document.getElementById('daily_ics').matches(':focus')) document.getElementById('daily_ics').value = s.ics_url || '';
     document.getElementById('night_on').checked = !!s.night_sleep_enabled;
     document.getElementById('night_start').value = s.night_start || '00:00';
     document.getElementById('night_end').value = s.night_end || '07:30';
@@ -700,7 +705,7 @@ function quickMode(m){
   postJson({mode:m});
 }
 function pushAgy(){ postJson({mode:'agy', title:agy_title.value, status:agy_status.value, body:agy_body.value}); }
-function pushDaily(){ postJson({mode:'daily', city:daily_city.value, note:daily_note.value}); }
+function pushDaily(){ postJson({mode:'daily', city:daily_city.value.trim(), note:daily_note.value.trim(), ics_url:daily_ics.value.trim()}); }
 function pushMail(){ postJson({mode:'mail'}); }
 async function pushGithub(force){
   const repo = gh_repo.value.trim();
@@ -1109,13 +1114,15 @@ class E290Handler(BaseHTTPRequestHandler):
                 prev_mode = STATE.get("mode")
                 allowed = (
                     "mode", "title", "status", "body", "footer", "items", "lines", "badge",
-                    "city", "note", "mail_page", "mail_index", "sleep_seconds", "refresh_mode",
+                    "city", "note", "ics_url", "mail_page", "mail_index", "sleep_seconds", "refresh_mode",
                     "rotate_180", "github_repo", "night_sleep_enabled", "night_start", "night_end",
                     "mac_lock_away", "mac_away_slot",
                 )
                 for key in allowed:
                     if key in body:
                         STATE[key] = body[key]
+                if body.get("mode") == "daily":
+                    apple_calendar.fetch_apple_calendar(ttl_seconds=60, ics_url_override=str(STATE.get("ics_url", "")))
                 if body.get("mode") == "mail" and "mail_index" not in body:
                     STATE["mail_index"] = -1
                     STATE["mail_page"] = 0
@@ -1385,7 +1392,7 @@ def _background_cache_warmer() -> None:
         except Exception:
             pass
         try:
-            apple_calendar.fetch_apple_calendar(ttl_seconds=300)
+            apple_calendar.fetch_apple_calendar(ttl_seconds=300, ics_url_override=str(STATE.get("ics_url", "")))
         except Exception:
             pass
         try:
