@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Antigravity E290 Wireless Display Server.
+Vision Master E290 Wireless Display Server (v2.1.0).
 
 Listens on 0.0.0.0:8790 so Heltec Vision Master E290 can poll /frame.bin over Wi-Fi,
-and provides a local Web UI (http://localhost:8790) + JSON API for Antigravity CLI/Skill.
+provides a modern Web Control Studio (http://localhost:8790) with live E-Ink preview,
+hardware telemetry, GitHub Star Counter, Pomodoro timer, Meshtastic bridge,
+AI Coding Agent / Home Assistant webhooks, Night Auto-Sleep & 1-Click Wireless OTA.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,22 +39,48 @@ LATEST_PNG = DATA_DIR / "latest.png"
 
 LOCK = threading.Lock()
 
+_github_cache: dict[str, Any] = {"repo": "", "ts": 0.0, "data": {}}
+
 DEFAULT_STATE: dict[str, Any] = {
     "mode": "agy",
-    "title": "ANTIGRAVITY",
+    "title": "VISION MASTER E290",
     "status": "ONLINE",
-    "body": "E290 无线墨水屏已连接！\n在 Antigravity 对话里说一句即可推上屏。",
+    "body": "E290 无线墨水屏已就绪！\n打开 Web Studio 或发送 Webhook 即可秒刷上屏。",
     "footer": "",
-    "items": [],
+    "items": [
+        "[x] Flash E290 v2.1.0 firmware",
+        "[ ] Try GitHub Star Counter & Pomodoro",
+        "[ ] Connect Claude Code / Home Assistant hook",
+    ],
     "lines": [],
     "badge": "",
     "city": "",
     "note": "",
     "mail_page": 0,
     "mail_index": -1,
+    "github_repo": "leo27315/vision-master-e290-display",
+    "pomodoro": {
+        "state": "idle",       # idle | running | paused | done
+        "phase": "focus",      # focus | break
+        "duration_sec": 1500,
+        "remaining_sec": 1500,
+        "end_ts": 0.0,
+        "sessions": 0,
+        "label": "Deep Work",
+    },
+    "meshtastic": {
+        "sender": "Waiting...",
+        "channel": "Private",
+        "text": "运行 integrations/meshtastic-bridge.py 即可自动同步消息上屏。",
+        "snr": "",
+        "rx_time": "",
+    },
     "sleep_seconds": 300,
     "refresh_mode": "auto",
     "rotate_180": True,
+    "night_sleep_enabled": False,
+    "night_start": "00:00",
+    "night_end": "07:30",
     "updated_at": "",
     "frame_hash": "",
     "e290": {
@@ -68,9 +96,11 @@ def load_state() -> dict[str, Any]:
     if STATE_FILE.exists():
         try:
             saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            merged = dict(DEFAULT_STATE)
+            merged = json.loads(json.dumps(DEFAULT_STATE))
             merged.update(saved)
             merged["e290"] = {**DEFAULT_STATE["e290"], **saved.get("e290", {})}
+            merged["pomodoro"] = {**DEFAULT_STATE["pomodoro"], **saved.get("pomodoro", {})}
+            merged["meshtastic"] = {**DEFAULT_STATE["meshtastic"], **saved.get("meshtastic", {})}
             return merged
         except Exception:
             pass
@@ -84,6 +114,119 @@ def save_state() -> None:
     STATE_FILE.write_text(json.dumps(STATE, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def fetch_github_stats(repo: str, ttl_seconds: int = 300, force: bool = False) -> dict[str, Any]:
+    repo = (repo or "").strip().strip("/")
+    if "/" not in repo:
+        return {"error": "Invalid owner/repo"}
+    now = time.time()
+    if not force and _github_cache["repo"] == repo and (now - _github_cache["ts"]) < ttl_seconds and _github_cache["data"]:
+        return dict(_github_cache["data"])
+    headers = {
+        "User-Agent": "vision-master-e290-display/2.1.0",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}", headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        data = {
+            "stars": int(raw.get("stargazers_count", 0)),
+            "forks": int(raw.get("forks_count", 0)),
+            "issues": int(raw.get("open_issues_count", 0)),
+            "watchers": int(raw.get("subscribers_count", raw.get("watchers_count", 0))),
+            "language": raw.get("language") or "",
+            "updated": datetime.now().strftime("%H:%M"),
+        }
+        _github_cache.update({"repo": repo, "ts": now, "data": data})
+        return dict(data)
+    except Exception as exc:
+        if _github_cache["repo"] == repo and _github_cache["data"]:
+            return dict(_github_cache["data"])
+        return {"error": str(exc)[:36]}
+
+
+def _sync_pomodoro_clock() -> dict[str, Any]:
+    """Update Pomodoro remaining_sec based on wall clock without blocking."""
+    p = STATE["pomodoro"]
+    if p.get("state") == "running":
+        rem = int(round(float(p.get("end_ts", 0.0)) - time.time()))
+        if rem <= 0:
+            p["remaining_sec"] = 0
+            p["state"] = "done"
+            p["end_ts"] = 0.0
+            if p.get("phase") == "focus":
+                p["sessions"] = int(p.get("sessions", 0)) + 1
+        else:
+            p["remaining_sec"] = rem
+    return p
+
+
+def _apply_pomodoro_action(action: str, minutes: int | None = None, label: str | None = None) -> dict[str, Any]:
+    p = _sync_pomodoro_clock()
+    if label is not None:
+        p["label"] = label.strip() or p.get("label") or "Deep Work"
+
+    act = (action or "toggle").lower()
+    if act == "toggle":
+        act = "pause" if p.get("state") == "running" else "start"
+
+    if act == "focus":
+        dur = max(1, int(minutes or 25)) * 60
+        p.update({"phase": "focus", "duration_sec": dur, "remaining_sec": dur, "state": "running", "end_ts": time.time() + dur})
+    elif act == "break":
+        dur = max(1, int(minutes or 5)) * 60
+        p.update({"phase": "break", "duration_sec": dur, "remaining_sec": dur, "state": "running", "end_ts": time.time() + dur})
+    elif act == "start":
+        if minutes is not None:
+            dur = max(1, int(minutes)) * 60
+            p["duration_sec"] = dur
+            p["remaining_sec"] = dur
+        rem = int(p.get("remaining_sec", 0))
+        if rem <= 0 or p.get("state") == "done":
+            rem = int(p.get("duration_sec", 1500))
+            p["remaining_sec"] = rem
+        p["state"] = "running"
+        p["end_ts"] = time.time() + rem
+    elif act == "pause":
+        p["state"] = "paused"
+        p["end_ts"] = 0.0
+    elif act == "reset":
+        dur = max(1, int(minutes)) * 60 if minutes is not None else int(p.get("duration_sec", 1500))
+        p.update({"duration_sec": dur, "remaining_sec": dur, "state": "idle", "end_ts": 0.0})
+    return p
+
+
+def _compute_night_force_sleep() -> int:
+    """Return deep-sleep duration in seconds if currently inside configured night window, else 0."""
+    if not STATE.get("night_sleep_enabled", False):
+        return 0
+    try:
+        sh, sm = [int(x) for x in str(STATE.get("night_start", "00:00")).split(":", 1)]
+        eh, em = [int(x) for x in str(STATE.get("night_end", "07:30")).split(":", 1)]
+    except Exception:
+        return 0
+
+    now = datetime.now()
+    cur_m = now.hour * 60 + now.minute
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return 0
+
+    in_window = (start_m <= cur_m < end_m) if start_m < end_m else (cur_m >= start_m or cur_m < end_m)
+    if not in_window:
+        return 0
+
+    wake_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+    if wake_dt <= now:
+        wake_dt += timedelta(days=1)
+    secs = int((wake_dt - now).total_seconds())
+    return max(60, min(secs, 43200))
+
+
 def render_current_state(image_bytes: bytes | None = None) -> tuple[bytes, str]:
     mode = STATE.get("mode", "agy")
     bat = STATE.get("e290", {}).get("battery_pct")
@@ -93,12 +236,10 @@ def render_current_state(image_bytes: bytes | None = None) -> tuple[bytes, str]:
     elif mode == "image" and LATEST_PNG.exists():
         mono = renderer.render_image_file(str(LATEST_PNG))
     elif mode == "daily":
-        # Non-blocking: read cached Calendar & Weather so E290 responds in <30ms
         events = list(apple_calendar._cal_cache.get("events", []))
         weather = apple_calendar._weather_cache.get("data")
         mono = renderer.render_daily(events=events, weather=weather, battery_pct=bat, note=STATE.get("note", ""))
     elif mode == "mail":
-        # Non-blocking: read cached unread mail (background warmer refreshes every 2 min)
         mail_data = dict(apple_calendar._mail_cache)
         all_msgs = mail_data.get("messages", [])
         total_pages = max(1, (len(all_msgs) + 3) // 4)
@@ -128,6 +269,15 @@ def render_current_state(image_bytes: bytes | None = None) -> tuple[bytes, str]:
             )
     elif mode == "todo":
         mono = renderer.render_todo(title=STATE.get("title", "今日待办"), items=STATE.get("items", []), battery_pct=bat)
+    elif mode == "github":
+        repo = str(STATE.get("github_repo", "leo27315/vision-master-e290-display"))
+        stats = dict(_github_cache["data"]) if _github_cache["repo"] == repo else {}
+        mono = renderer.render_github(repo=repo, stats=stats, battery_pct=bat)
+    elif mode == "pomodoro":
+        p = _sync_pomodoro_clock()
+        mono = renderer.render_pomodoro(pomo=p, battery_pct=bat)
+    elif mode == "meshtastic":
+        mono = renderer.render_meshtastic(mesh=STATE.get("meshtastic"), battery_pct=bat)
     elif mode == "card":
         mono = renderer.render_card(
             title=STATE.get("title", "信息卡"),
@@ -136,7 +286,7 @@ def render_current_state(image_bytes: bytes | None = None) -> tuple[bytes, str]:
         )
     else:
         mono = renderer.render_agy(
-            title=STATE.get("title", "ANTIGRAVITY"),
+            title=STATE.get("title", "VISION MASTER E290"),
             status=STATE.get("status", "ONLINE"),
             body=STATE.get("body", ""),
             footer=STATE.get("footer", ""),
@@ -153,13 +303,14 @@ def render_current_state(image_bytes: bytes | None = None) -> tuple[bytes, str]:
     return frame, fhash
 
 
-def _notify_e290_live_push(frame: bytes, fhash: str) -> None:
+def _notify_e290_live_push(frame: bytes, fhash: str, force_full: bool = False) -> None:
     """If E290 is awake/listening in Always-On mode, push immediately via base64 (best-effort)."""
     ip = STATE.get("e290", {}).get("ip")
     if not ip:
         return
     try:
         b64_payload = base64.b64encode(frame)
+        rmode = "full" if force_full else str(STATE.get("refresh_mode", "auto"))
         req = urllib.request.Request(
             f"http://{ip}/push",
             data=b64_payload,
@@ -167,7 +318,7 @@ def _notify_e290_live_push(frame: bytes, fhash: str) -> None:
             headers={
                 "Content-Type": "text/plain",
                 "X-Frame-Hash": fhash,
-                "X-Refresh-Mode": str(STATE.get("refresh_mode", "auto")),
+                "X-Refresh-Mode": rmode,
             },
         )
         with urllib.request.urlopen(req, timeout=2.5):
@@ -192,176 +343,403 @@ HTML_UI = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Antigravity · E290 墨水屏控制台</title>
+<title>Vision Master E290 · Control Studio</title>
 <style>
-  :root { --bg:#0f1115; --card:#171a21; --line:#2a2f3a; --fg:#e8ecf2; --muted:#9aa3b2; --acc:#5ea1ff; }
+  :root {
+    --bg:#0b0d12; --card:#141821; --card2:#1a202c; --line:#273042;
+    --fg:#edf2f7; --muted:#8f9bb3; --acc:#5ea1ff; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:var(--bg); color:var(--fg); padding:24px; }
-  .wrap { max-width:860px; margin:0 auto; }
-  h1 { margin:0 0 6px; font-size:20px; }
-  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
-  .preview-box { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; display:flex; flex-direction:column; align-items:center; gap:12px; margin-bottom:20px; }
-  .eink-bezel { background:#e7e5df; padding:14px; border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.45); }
-  .eink-bezel img { display:block; width:592px; max-width:100%; height:auto; image-rendering:pixelated; border:1px solid #333; }
-  .meta { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC",sans-serif; background:var(--bg); color:var(--fg); padding:20px 16px 48px; }
+  .wrap { max-width:960px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
+  h1 { margin:0; font-size:21px; letter-spacing:-.02em; }
+  .sub { color:var(--muted); font-size:12px; margin-top:4px; }
+  code { background:#090b0f; border:1px solid var(--line); border-radius:6px; padding:2px 6px; font-size:12px; color:#c8d8f0; }
+
+  /* Hero E-Ink Bezel + Live Telemetry */
+  .studio-hero { background:linear-gradient(145deg,#151b26,#10141c); border:1px solid var(--line); border-radius:18px; padding:20px; margin-bottom:18px; display:flex; flex-direction:column; align-items:center; gap:14px; }
+  .bezel-outer { background:linear-gradient(160deg,#252a34,#14171e); padding:14px 20px 14px 16px; border-radius:16px; box-shadow:0 16px 40px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.08); display:flex; align-items:center; gap:14px; max-width:100%; }
+  .bezel-screen { background:#eceae2; padding:8px; border-radius:6px; box-shadow:inset 0 2px 6px rgba(0,0,0,.35); }
+  .bezel-screen img { display:block; width:592px; max-width:100%; height:auto; image-rendering:pixelated; border:1px solid #222; }
+  .bezel-btns { display:flex; flex-direction:column; gap:10px; }
+  .hw-btn { width:26px; height:26px; border-radius:50%; background:#2e3646; border:1px solid #48536a; color:#cbd5e1; font-size:11px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; padding:0; margin:0; }
+  .hw-btn:hover { background:var(--acc); color:#07111f; }
+  .telemetry { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
+  .pill { background:#0d1017; border:1px solid var(--line); border-radius:999px; padding:4px 11px; font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:6px; }
+  .pill b { color:var(--fg); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .dot.off { background:var(--err); }
+
+  /* Mode Switcher Bar */
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
+  .tab { background:var(--card); border:1px solid var(--line); color:var(--muted); border-radius:10px; padding:8px 13px; font-size:13px; font-weight:600; cursor:pointer; margin:0; transition:.15s; }
+  .tab:hover { border-color:var(--acc); color:var(--fg); }
+  .tab.active { background:var(--acc); color:#07111f; border-color:var(--acc); }
+
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-  @media (max-width:720px){ .grid{ grid-template-columns:1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
-  .card h2 { margin:0 0 12px; font-size:15px; }
-  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
-  input, textarea, select { width:100%; background:#0c0e12; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; font-family:inherit; }
-  textarea { min-height:84px; resize:vertical; }
-  button { margin-top:10px; background:var(--acc); color:#08101c; border:none; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; font-size:13px; }
-  button.sec { background:#252b36; color:var(--fg); }
-  .row { display:flex; gap:8px; flex-wrap:wrap; }
-  .toast { position:fixed; right:20px; bottom:20px; background:#1f6f43; color:#fff; padding:10px 14px; border-radius:8px; display:none; font-size:13px; }
+  @media (max-width:760px){ .grid{ grid-template-columns:1fr; } .bezel-outer{ padding:10px; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; display:flex; align-items:center; justify-content:space-between; }
+  label { display:block; font-size:12px; color:var(--muted); margin:9px 0 4px; }
+  input, textarea, select { width:100%; background:#0a0d13; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; font-family:inherit; }
+  textarea { min-height:78px; resize:vertical; }
+  button { margin-top:10px; background:var(--acc); color:#07111f; border:none; border-radius:8px; padding:8px 14px; font-weight:700; cursor:pointer; font-size:13px; }
+  button.sec { background:#232b3a; color:var(--fg); font-weight:600; }
+  button.ok { background:var(--ok); color:#05140b; }
+  button.warn { background:var(--warn); color:#1a1002; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+
+  /* Interactive Todo */
+  .todo-list { display:flex; flex-direction:column; gap:6px; margin:8px 0; max-height:170px; overflow:auto; }
+  .todo-row { display:flex; align-items:center; gap:8px; background:#0d1017; border:1px solid var(--line); border-radius:8px; padding:6px 10px; font-size:13px; }
+  .todo-row input[type=checkbox] { width:16px; height:16px; margin:0; accent-color:var(--acc); }
+  .todo-row span.done { text-decoration:line-through; color:var(--muted); }
+  .todo-row .del { margin:0 0 0 auto; background:transparent; color:var(--muted); padding:2px 6px; font-size:12px; }
+
+  /* Dropzone + Dither preview */
+  .dropzone { border:1.5px dashed var(--line); border-radius:10px; padding:12px; text-align:center; background:#0a0d13; cursor:pointer; }
+  .dropzone:hover { border-color:var(--acc); }
+  .dropzone canvas { display:block; margin:8px auto 0; width:296px; max-width:100%; height:128px; image-rendering:pixelated; border:1px solid #333; background:#fff; }
+
+  .toast { position:fixed; right:20px; bottom:20px; background:#166534; color:#fff; padding:10px 15px; border-radius:10px; display:none; font-size:13px; box-shadow:0 8px 24px rgba(0,0,0,.45); z-index:99; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>◆ Antigravity · E290 无线墨水屏控制台</h1>
-  <div class="sub">E290 拉图地址：<code>http://__LAN_IP__:8790/frame.bin</code> · Bonjour 自动发现：<code>http://__MDNS_HOST__:8790</code></div>
+  <header>
+    <div>
+      <h1>◆ Vision Master E290 · Control Studio</h1>
+      <div class="sub">拉图地址 <code>http://__LAN_IP__:8790/frame.bin</code> · mDNS <code>http://__MDNS_HOST__:8790</code></div>
+    </div>
+    <div class="row">
+      <button class="sec" style="margin:0" onclick="refreshAll()">刷新状态</button>
+    </div>
+  </header>
 
-  <div class="preview-box">
-    <div class="eink-bezel"><img id="prev" src="/preview.png" alt="E290 Preview" /></div>
-    <div class="meta" id="meta">加载状态中…</div>
+  <section class="studio-hero">
+    <div class="bezel-outer">
+      <div class="bezel-screen"><img id="prev" src="/preview.png" alt="E290 Live Screen" /></div>
+      <div class="bezel-btns">
+        <button class="hw-btn" title="模拟按 C 键切屏" onclick="simBtn('c')">C</button>
+        <button class="hw-btn" title="模拟按 P 键刷新/交互" onclick="simBtn('p')">P</button>
+      </div>
+    </div>
+    <div class="telemetry" id="telemetry">
+      <span class="pill"><span class="dot" id="dot"></span><b id="t_online">检测中…</b></span>
+      <span class="pill">模式 <b id="t_mode">-</b></span>
+      <span class="pill">固件 <b id="t_fw">-</b></span>
+      <span class="pill">电量 <b id="t_bat">-</b></span>
+      <span class="pill">Wi-Fi <b id="t_rssi">-</b></span>
+      <span class="pill">刷新 <b id="t_ref">-</b></span>
+    </div>
+  </section>
+
+  <div class="tabs" id="modeTabs">
+    <button class="tab" data-m="agy" onclick="quickMode('agy')">◆ AI 看板</button>
+    <button class="tab" data-m="daily" onclick="quickMode('daily')">☀ 日历天气</button>
+    <button class="tab" data-m="mail" onclick="quickMode('mail')">✉ 未读邮件</button>
+    <button class="tab" data-m="todo" onclick="quickMode('todo')">☑ 待办清单</button>
+    <button class="tab" data-m="github" onclick="quickMode('github')">★ GitHub Star</button>
+    <button class="tab" data-m="pomodoro" onclick="quickMode('pomodoro')">◉ 番茄钟</button>
+    <button class="tab" data-m="meshtastic" onclick="quickMode('meshtastic')">◈ Meshtastic</button>
   </div>
 
   <div class="grid">
+    <!-- 1. GitHub Live Star Counter + Pomodoro -->
     <div class="card">
-      <h2>1. Antigravity 消息看板</h2>
-      <label>标题</label>
-      <input id="agy_title" value="ANTIGRAVITY" />
-      <label>状态徽章</label>
-      <input id="agy_status" value="ONLINE" />
-      <label>显示正文（自动换行，支持中文）</label>
-      <textarea id="agy_body">E290 无线桌面副屏已就绪！</textarea>
-      <button onclick="pushAgy()">推送到 E290</button>
+      <h2>★ GitHub Star 实时计数器</h2>
+      <label>监控仓库（owner/repo）</label>
+      <input id="gh_repo" value="leo27315/vision-master-e290-display" />
+      <div class="row">
+        <button onclick="pushGithub(true)">拉取并上屏</button>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--line);margin:16px 0" />
+      <h2>◉ 番茄钟（0.5s 无闪局刷倒计时）</h2>
+      <label>任务标签</label>
+      <input id="pomo_label" value="Deep Work" />
+      <div class="row">
+        <button class="ok" onclick="pomoAction('focus',25)">▶ 25m 专注</button>
+        <button class="sec" onclick="pomoAction('break',5)">☕ 5m 休息</button>
+        <button class="warn" onclick="pomoAction('toggle')">⏯ 暂停/继续</button>
+        <button class="sec" onclick="pomoAction('reset')">↺ 重置</button>
+      </div>
     </div>
 
+    <!-- 2. Interactive Todo Checklist -->
     <div class="card">
-      <h2>2. 苹果日历 + 天气 / 未读邮件</h2>
-      <label>城市（留空自动定位，单城市如 Xian / Shanghai）</label>
-      <input id="daily_city" placeholder="留空自动定位" />
-      <label>底部小备注（可选）</label>
-      <input id="daily_note" placeholder="例如：出门带充电宝" />
+      <h2>☑ 交互式待办清单</h2>
+      <label>清单标题</label>
+      <input id="todo_title" value="今日待办" />
+      <div class="todo-list" id="todo_list"></div>
       <div class="row">
-        <button onclick="pushDaily()">切到日历+天气</button>
-        <button onclick="pushMail()">切到未读邮件列表</button>
+        <input id="todo_new" placeholder="输入新待办回车添加…" style="flex:1" onkeydown="if(event.key==='Enter')addTodo()" />
+        <button style="margin:0" onclick="addTodo()">添加并上屏</button>
       </div>
-      <details style="margin-top:10px;font-size:12px;color:var(--muted)">
-        <summary style="cursor:pointer">配置 IMAP 邮箱（不填则自动读本机 Apple Mail）</summary>
-        <label>IMAP 服务器（如 imap.qq.com / imap.mail.me.com / imap.163.com）</label>
-        <input id="imap_host" placeholder="imap.qq.com" />
-        <label>邮箱账号</label>
-        <input id="imap_user" placeholder="you@qq.com" />
-        <label>授权码 / App 专用密码（仅存本机 Mac，不写进 E290）</label>
-        <input id="imap_pass" type="password" placeholder="授权码" />
-        <div class="row">
-          <button class="sec" onclick="saveImap(true)">保存 IMAP 并刷新邮件</button>
-          <button class="sec" onclick="saveImap(false)">改回本机 Apple Mail</button>
-        </div>
-      </details>
-      <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
-      <h2>3. 快捷铭牌 / 露营卡</h2>
+    </div>
+
+    <!-- 3. AI Note + Calendar/Mail -->
+    <div class="card">
+      <h2>◆ AI / 便签消息看板</h2>
       <div class="row">
-        <button class="sec" onclick="presetCamp()">470 露营应急卡</button>
+        <input id="agy_title" value="ANTIGRAVITY" style="flex:1" placeholder="标题" />
+        <input id="agy_status" value="ONLINE" style="width:110px" placeholder="徽章" />
+      </div>
+      <label>正文（自动换行，支持中文）</label>
+      <textarea id="agy_body">E290 无线桌面副屏已就绪！</textarea>
+      <div class="row">
+        <button onclick="pushAgy()">推送看板</button>
+        <button class="sec" onclick="presetCamp()">露营应急卡</button>
         <button class="sec" onclick="presetParking()">临时挪车牌</button>
       </div>
-    </div>
 
-    <div class="card">
-      <h2>4. 待办清单</h2>
-      <label>标题</label>
-      <input id="todo_title" value="今日待办" />
-      <label>每行一项（[x] 开头表示已完成）</label>
-      <textarea id="todo_items">[x] 升级 Cardputer-Adv & Ripple UI
-[ ] 检查 T114 / V3 电量
-[ ] 打包露营装备</textarea>
-      <button onclick="pushTodo()">推送待办清单</button>
-    </div>
-
-    <div class="card">
-      <h2>5. 上传任意图片 & 休眠设置</h2>
-      <label>选择图片（自动抖动转 296×128 黑白图）</label>
-      <input id="img_file" type="file" accept="image/*" />
-      <button onclick="pushImage()">上传并上屏</button>
-      <label style="margin-top:14px">E290 唤醒刷新间隔（秒，0 = 静态定格不唤醒）</label>
-      <div class="row">
-        <input id="sleep_sec" type="number" value="300" style="width:120px" />
-        <button class="sec" style="margin-top:0" onclick="updateSleep()">保存间隔</button>
-      </div>
       <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
-      <div style="font-size:12px;color:var(--muted);line-height:1.6">
-        <b>iPhone Siri 快捷指令接口：</b><br/>
-        <code>http://__MDNS_HOST__:8790/api/siri?text=要显示的文字</code><br/>
-        在 iPhone「快捷指令」建两步：<code>请求输入</code> → <code>获取 URL 内容</code>，对着 Siri 喊一声即可上屏。
+      <h2>☀ 日历天气 & 邮箱</h2>
+      <div class="row">
+        <input id="daily_city" placeholder="城市(留空自动)" style="flex:1" />
+        <input id="daily_note" placeholder="底部备注(可选)" style="flex:1" />
+      </div>
+      <div class="row">
+        <button class="sec" onclick="pushDaily()">切日历天气</button>
+        <button class="sec" onclick="pushMail()">切未读邮件</button>
+      </div>
+      <details style="margin-top:8px;font-size:12px;color:var(--muted)">
+        <summary style="cursor:pointer">配置 IMAP 邮箱（留空默认读 Apple Mail）</summary>
+        <input id="imap_host" placeholder="imap.qq.com" style="margin-top:6px" />
+        <input id="imap_user" placeholder="you@qq.com" style="margin-top:6px" />
+        <input id="imap_pass" type="password" placeholder="授权码" style="margin-top:6px" />
+        <div class="row">
+          <button class="sec" onclick="saveImap(true)">保存 IMAP</button>
+          <button class="sec" onclick="saveImap(false)">用 Apple Mail</button>
+        </div>
+      </details>
+    </div>
+
+    <!-- 4. Photo Dither Upload + Night Sleep + 1-Click Wireless OTA -->
+    <div class="card">
+      <h2>🖼 拖图抖动预览上屏</h2>
+      <div class="dropzone" id="dz" onclick="img_file.click()">
+        <div style="font-size:12px;color:var(--muted)">点击或拖拽任意图片到此，实时预览 1-bit 墨水屏抖动效果</div>
+        <canvas id="dither_cv" width="296" height="128"></canvas>
+      </div>
+      <input id="img_file" type="file" accept="image/*" style="display:none" />
+      <div class="row">
+        <button onclick="pushImage()">推送图片上屏</button>
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--line);margin:14px 0" />
+      <h2>🌙 智能续航 & 无线 Web OTA</h2>
+      <div class="row">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--fg)">
+          <input type="checkbox" id="night_on" style="width:16px;height:16px;margin:0" /> 夜间自动深睡
+        </label>
+        <input id="night_start" value="00:00" style="width:82px" title="开始时间" />
+        <span style="color:var(--muted)">→</span>
+        <input id="night_end" value="07:30" style="width:82px" title="唤醒时间" />
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span style="font-size:12px;color:var(--muted)">刷新间隔(秒)</span>
+        <input id="sleep_sec" type="number" value="300" style="width:90px" />
+        <button class="sec" style="margin:0" onclick="savePower()">保存策略</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="ota_file" type="file" accept=".bin" style="flex:1" />
+        <button class="warn" style="margin:0" onclick="pushOta()">无线 OTA</button>
       </div>
     </div>
   </div>
 </div>
 <div class="toast" id="toast">已更新</div>
 <script>
+let todoItems = [];
+let pendingImageFile = null;
+
 function showToast(msg){
   const t=document.getElementById('toast');
   t.textContent=msg; t.style.display='block';
-  setTimeout(()=>t.style.display='none', 2200);
+  setTimeout(()=>t.style.display='none', 2400);
 }
-async function refreshStatus(){
-  const r = await fetch('/api/status');
-  const s = await r.json();
-  document.getElementById('prev').src = '/preview.png?t=' + Date.now();
-  document.getElementById('sleep_sec').value = s.sleep_seconds;
-  const e = s.e290 || {};
-  document.getElementById('meta').innerHTML =
-    `<span>模式: <b>${s.mode}</b></span>` +
-    `<span>帧哈希: <code>${s.frame_hash}</code></span>` +
-    `<span>更新时间: ${s.updated_at || '-'}</span>` +
-    `<span>E290 上次拉图: ${e.last_seen || '尚未连接'}</span>` +
-    `<span>电量: ${e.battery_pct != null ? e.battery_pct + '%' : '-'}</span>`;
+
+function renderTodoUI(){
+  const box = document.getElementById('todo_list');
+  box.innerHTML = '';
+  todoItems.forEach((raw, idx)=>{
+    const done = /^\[(x|X)\]/.test(raw.trim());
+    const text = raw.replace(/^\[(x|X| )\]\s*/, '');
+    const row = document.createElement('div');
+    row.className = 'todo-row';
+    row.innerHTML = `<input type="checkbox" ${done?'checked':''} onchange="toggleTodo(${idx})" />` +
+                    `<span class="${done?'done':''}">${text.replace(/</g,'&lt;')}</span>` +
+                    `<button class="del" onclick="delTodo(${idx})">✕</button>`;
+    box.appendChild(row);
+  });
 }
+
+function toggleTodo(i){
+  const s = todoItems[i].trim();
+  const done = /^\[(x|X)\]/.test(s);
+  const label = s.replace(/^\[(x|X| )\]\s*/, '');
+  todoItems[i] = (done ? '[ ] ' : '[x] ') + label;
+  renderTodoUI();
+  postJson({mode:'todo', title:todo_title.value, items:todoItems});
+}
+function delTodo(i){
+  todoItems.splice(i, 1);
+  renderTodoUI();
+  postJson({mode:'todo', title:todo_title.value, items:todoItems});
+}
+function addTodo(){
+  const v = todo_new.value.trim();
+  if(!v) return;
+  todoItems.push('[ ] ' + v);
+  todo_new.value = '';
+  renderTodoUI();
+  postJson({mode:'todo', title:todo_title.value, items:todoItems});
+}
+
+async function refreshAll(){
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    document.getElementById('prev').src = '/preview.png?t=' + Date.now();
+    document.getElementById('t_mode').textContent = s.mode;
+    document.getElementById('sleep_sec').value = s.sleep_seconds;
+    document.getElementById('gh_repo').value = s.github_repo || 'leo27315/vision-master-e290-display';
+    document.getElementById('night_on').checked = !!s.night_sleep_enabled;
+    document.getElementById('night_start').value = s.night_start || '00:00';
+    document.getElementById('night_end').value = s.night_end || '07:30';
+    if(Array.isArray(s.items)){ todoItems = s.items.slice(); renderTodoUI(); }
+    document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.m === s.mode));
+    const e = s.e290 || {};
+    document.getElementById('t_bat').textContent = e.battery_pct != null ? `${e.battery_pct}% (${e.battery_mv||'-'}mV)` : '-';
+  } catch(err){}
+
+  try {
+    const dr = await fetch('/api/device_info');
+    const d = await dr.json();
+    const dot = document.getElementById('dot');
+    if(d.online){
+      dot.className = 'dot on';
+      document.getElementById('t_online').textContent = `在线 ${d.ip}`;
+      document.getElementById('t_fw').textContent = 'v' + (d.fw || '?');
+      document.getElementById('t_bat').textContent = `${d.battery_pct}% (${d.battery_mv}mV)`;
+      document.getElementById('t_rssi').textContent = `${d.rssi} dBm`;
+      document.getElementById('t_ref').textContent = `${d.refreshes}次 (diff ${d.last_diff_pct ?? '-'}%)`;
+    } else {
+      dot.className = 'dot off';
+      document.getElementById('t_online').textContent = d.ip ? `休眠/离线 (${d.ip})` : '等待设备连接';
+    }
+  } catch(err){}
+}
+
 async function postJson(payload){
   const r = await fetch('/api/push', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-  if(r.ok){ showToast('画面已更新（E290 下次唤醒自动同步）'); refreshStatus(); }
+  if(r.ok){ showToast('已推送到 E290'); setTimeout(refreshAll, 300); }
 }
-function pushAgy(){
-  postJson({mode:'agy', title:agy_title.value, status:agy_status.value, body:agy_body.value});
+
+function quickMode(m){
+  if(m === 'github'){ pushGithub(false); return; }
+  postJson({mode:m});
 }
-function pushDaily(){
-  postJson({mode:'daily', city:daily_city.value, note:daily_note.value});
+function pushAgy(){ postJson({mode:'agy', title:agy_title.value, status:agy_status.value, body:agy_body.value}); }
+function pushDaily(){ postJson({mode:'daily', city:daily_city.value, note:daily_note.value}); }
+function pushMail(){ postJson({mode:'mail'}); }
+async function pushGithub(force){
+  const repo = gh_repo.value.trim();
+  const r = await fetch('/api/push', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode:'github', github_repo:repo, force_github:!!force})});
+  if(r.ok){ showToast('GitHub Star 卡片已上屏'); setTimeout(refreshAll, 300); }
 }
-function pushMail(){
-  postJson({mode:'mail'});
+async function pomoAction(action, minutes){
+  const body = {action, label:pomo_label.value};
+  if(minutes) body.minutes = minutes;
+  const r = await fetch('/api/pomodoro', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  if(r.ok){ showToast('番茄钟已更新'); setTimeout(refreshAll, 250); }
+}
+async function simBtn(btn){
+  await fetch('/frame.bin?btn=' + btn);
+  showToast('已模拟按键 ' + btn.toUpperCase());
+  setTimeout(refreshAll, 250);
+}
+function savePower(){
+  postJson({
+    sleep_seconds: parseInt(sleep_sec.value || '300', 10),
+    night_sleep_enabled: night_on.checked,
+    night_start: night_start.value,
+    night_end: night_end.value
+  });
 }
 async function saveImap(enabled){
-  const payload = {enabled, host:imap_host.value, user:imap_user.value, password:imap_pass.value, port:993};
-  const r = await fetch('/api/mail_config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-  if(r.ok){ showToast(enabled?'IMAP 已保存，正在拉取邮件':'已切回本机 Apple Mail'); pushMail(); }
-}
-function pushTodo(){
-  const items = todo_items.value.split('\\n').map(x=>x.trim()).filter(Boolean);
-  postJson({mode:'todo', title:todo_title.value, items});
+  const r = await fetch('/api/mail_config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled, host:imap_host.value, user:imap_user.value, password:imap_pass.value, port:993})});
+  if(r.ok){ showToast(enabled?'IMAP 已保存':'已切回 Apple Mail'); pushMail(); }
 }
 function presetCamp(){
-  postJson({mode:'card', title:'露营应急 MeshCore 470', badge:'CN470', lines:['频率 495.2 MHz · BW 125 kHz', 'SF9 · CR 4/5 · Path 1 byte', '功率 17 dBm · 小队应急专用']});
+  postJson({mode:'card', title:'露营应急 CN470', badge:'PRIVATE', lines:['478.875 MHz · 17 dBm', '仅限小队私密应急使用', '无信号区域自动接力']});
 }
 function presetParking(){
   const phone = prompt('输入挪车电话：', '138-0000-0000');
   if(!phone) return;
   postJson({mode:'card', title:'临时停车 · 请联系挪车', badge:'抱歉打扰', lines:[phone, '马上过来，谢谢理解！']});
 }
-function updateSleep(){
-  postJson({sleep_seconds: parseInt(sleep_sec.value || '300', 10)});
+
+// Drag & Drop Floyd-Steinberg Dither Preview
+function previewDither(file){
+  pendingImageFile = file;
+  const cv = document.getElementById('dither_cv'), ctx = cv.getContext('2d');
+  const im = new Image();
+  im.onload = ()=>{
+    ctx.fillStyle='#fff'; ctx.fillRect(0,0,296,128);
+    const s = Math.max(296/im.width, 128/im.height);
+    const w = im.width*s, h = im.height*s;
+    ctx.drawImage(im, (296-w)/2, (128-h)/2, w, h);
+    const id = ctx.getImageData(0,0,296,128);
+    const d = id.data, g = new Float32Array(296*128);
+    for(let i=0;i<296*128;i++) g[i]=0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2];
+    for(let y=0;y<128;y++){
+      for(let x=0;x<296;x++){
+        const i=y*296+x, old=g[i], nw=old<128?0:255, err=old-nw;
+        g[i]=nw;
+        if(x+1<296) g[i+1]+=err*7/16;
+        if(y+1<128){
+          if(x>0) g[i+295]+=err*3/16;
+          g[i+296]+=err*5/16;
+          if(x+1<296) g[i+297]+=err*1/16;
+        }
+        d[i*4]=d[i*4+1]=d[i*4+2]=nw; d[i*4+3]=255;
+      }
+    }
+    ctx.putImageData(id,0,0);
+  };
+  im.src = URL.createObjectURL(file);
 }
+img_file.onchange = e => { if(e.target.files[0]) previewDither(e.target.files[0]); };
+const dz = document.getElementById('dz');
+dz.ondragover = e => { e.preventDefault(); dz.style.borderColor='#5ea1ff'; };
+dz.ondragleave = () => { dz.style.borderColor='#273042'; };
+dz.ondrop = e => { e.preventDefault(); dz.style.borderColor='#273042'; if(e.dataTransfer.files[0]) previewDither(e.dataTransfer.files[0]); };
+
 async function pushImage(){
-  const f = img_file.files[0];
-  if(!f) return alert('请先选图片');
+  const f = pendingImageFile || img_file.files[0];
+  if(!f) return alert('请先选择或拖入图片');
   const buf = await f.arrayBuffer();
   const r = await fetch('/api/upload', {method:'POST', body:buf});
-  if(r.ok){ showToast('图片已转换上屏'); refreshStatus(); }
+  if(r.ok){ showToast('抖动图片已上屏'); setTimeout(refreshAll, 300); }
 }
-refreshStatus();
-setInterval(refreshStatus, 10000);
+
+async function pushOta(){
+  const f = ota_file.files[0];
+  if(!f) return alert('请先选择 firmware.bin');
+  showToast('正在无线推送 OTA 固件，请勿断电…');
+  const buf = await f.arrayBuffer();
+  const r = await fetch('/api/ota', {method:'POST', body:buf});
+  const j = await r.json();
+  if(r.ok && j.ok){ showToast('OTA 成功！E290 正在自动重启…'); setTimeout(refreshAll, 6000); }
+  else { alert('OTA 失败: ' + (j.error || r.status)); }
+}
+
+refreshAll();
+setInterval(refreshAll, 10000);
 </script>
 </body>
 </html>
@@ -404,6 +782,20 @@ class E290Handler(BaseHTTPRequestHandler):
             self._send(200, html, "text/html; charset=utf-8")
             return
 
+        if path == "/api/device_info":
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(200, json.dumps({"online": False, "ip": None}).encode(), "application/json")
+                return
+            try:
+                with urllib.request.urlopen(f"http://{ip}/api/info", timeout=1.5) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                info["online"] = True
+                self._send(200, json.dumps(info).encode(), "application/json")
+            except Exception:
+                self._send(200, json.dumps({"online": False, "ip": ip}).encode(), "application/json")
+            return
+
         if path == "/api/siri":
             txt = qs.get("text", [""])[0].strip()
             title = qs.get("title", ["SIRI 便签"])[0].strip() or "SIRI 便签"
@@ -423,7 +815,9 @@ class E290Handler(BaseHTTPRequestHandler):
 
         if path == "/preview.png":
             with LOCK:
-                if not LATEST_PNG.exists():
+                if STATE.get("mode") == "pomodoro" and STATE["pomodoro"].get("state") == "running":
+                    render_current_state()
+                elif not LATEST_PNG.exists():
                     render_current_state()
                 data = LATEST_PNG.read_bytes()
             self._send(200, data, "image/png")
@@ -431,6 +825,7 @@ class E290Handler(BaseHTTPRequestHandler):
 
         if path == "/api/status":
             with LOCK:
+                _sync_pomodoro_clock()
                 payload = json.dumps(STATE, ensure_ascii=False).encode("utf-8")
             self._send(200, payload, "application/json; charset=utf-8")
             return
@@ -439,10 +834,10 @@ class E290Handler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] INCOMING {self.client_address[0]} {self.path}\n")
             sys.stderr.flush()
             with LOCK:
-                # Record E290 telemetry
                 e = STATE["e290"]
                 e["last_seen"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                e["ip"] = self.client_address[0]
+                if self.client_address[0] != "127.0.0.1":
+                    e["ip"] = self.client_address[0]
                 if "bat" in qs:
                     try:
                         e["battery_pct"] = int(qs["bat"][0])
@@ -454,14 +849,13 @@ class E290Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         pass
 
-                # Handle physical button actions from E290 (btn=c / btn=p)
                 btn = qs.get("btn", [""])[0].lower()
                 force_rerender = False
                 if btn == "c":
                     if STATE.get("mode") == "mail" and int(STATE.get("mail_index", -1)) >= 0:
                         STATE["mail_index"] = -1
                     else:
-                        cycle = ["agy", "daily", "mail", "todo"]
+                        cycle = ["agy", "daily", "mail", "todo", "github", "pomodoro"]
                         cur = STATE.get("mode", "agy")
                         nxt = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else "agy"
                         STATE["mode"] = nxt
@@ -469,7 +863,8 @@ class E290Handler(BaseHTTPRequestHandler):
                         STATE["mail_index"] = -1
                     force_rerender = True
                 elif btn == "p":
-                    if STATE.get("mode") == "mail":
+                    cur_mode = STATE.get("mode", "agy")
+                    if cur_mode == "mail":
                         mail_data = apple_calendar.fetch_unread_emails(max_items=12)
                         all_msgs = mail_data.get("messages", [])
                         total_pages = max(1, (len(all_msgs) + 3) // 4)
@@ -489,14 +884,17 @@ class E290Handler(BaseHTTPRequestHandler):
                                 STATE["mail_index"] = -1
                             else:
                                 STATE["mail_index"] = nxt_idx
+                    elif cur_mode == "pomodoro":
+                        _apply_pomodoro_action("toggle")
+                    elif cur_mode == "github":
+                        threading.Thread(target=fetch_github_stats, args=(STATE.get("github_repo", ""), 0, True), daemon=True).start()
                     else:
-                        # Refresh dynamic data on P in other modes
                         apple_calendar._cal_cache["ts"] = 0.0
                         apple_calendar._mail_cache["ts"] = 0.0
                     force_rerender = True
 
-                # Re-render dynamic modes (daily/mail) or button-triggered transitions
-                if force_rerender or STATE.get("mode") in ("daily", "mail") or not LATEST_BIN.exists():
+                dynamic_modes = ("daily", "mail", "github", "pomodoro")
+                if force_rerender or STATE.get("mode") in dynamic_modes or not LATEST_BIN.exists():
                     frame, fhash = render_current_state()
                 else:
                     frame = LATEST_BIN.read_bytes()
@@ -504,16 +902,19 @@ class E290Handler(BaseHTTPRequestHandler):
                     save_state()
 
                 client_hash = qs.get("hash", [""])[0]
-                sleep_sec = str(int(STATE.get("sleep_seconds", 300)))
+                sleep_sec = int(STATE.get("sleep_seconds", 300))
+                if STATE.get("mode") == "pomodoro" and STATE["pomodoro"].get("state") == "running":
+                    sleep_sec = 30
                 refresh_mode = STATE.get("refresh_mode", "auto")
-                # Force clean full refresh on mode switches, manual P refresh, or photo mode to eliminate ghosting
-                if btn in ("c", "p") or STATE.get("mode") == "image":
+                if btn == "c" or (btn == "p" and STATE.get("mode") != "pomodoro") or STATE.get("mode") == "image":
                     refresh_mode = "full"
+                force_sleep = 0 if btn else _compute_night_force_sleep()
 
             headers = {
                 "X-Frame-Hash": fhash,
-                "X-Sleep-Seconds": sleep_sec,
+                "X-Sleep-Seconds": str(sleep_sec),
                 "X-Refresh-Mode": refresh_mode,
+                "X-Force-Sleep": str(force_sleep),
             }
             if client_hash and client_hash == fhash:
                 self._send(304, b"", "application/octet-stream", headers)
@@ -535,8 +936,19 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
                 return
 
+            force_gh = bool(body.get("force_github"))
+            if body.get("mode") == "github" or "github_repo" in body:
+                target_repo = str(body.get("github_repo") or STATE.get("github_repo", ""))
+                fetch_github_stats(target_repo, ttl_seconds=300, force=force_gh)
+
             with LOCK:
-                for key in ("mode", "title", "status", "body", "footer", "items", "lines", "badge", "city", "note", "mail_page", "mail_index", "sleep_seconds", "refresh_mode", "rotate_180"):
+                prev_mode = STATE.get("mode")
+                allowed = (
+                    "mode", "title", "status", "body", "footer", "items", "lines", "badge",
+                    "city", "note", "mail_page", "mail_index", "sleep_seconds", "refresh_mode",
+                    "rotate_180", "github_repo", "night_sleep_enabled", "night_start", "night_end",
+                )
+                for key in allowed:
                     if key in body:
                         STATE[key] = body[key]
                 if body.get("mode") == "mail" and "mail_index" not in body:
@@ -544,9 +956,78 @@ class E290Handler(BaseHTTPRequestHandler):
                     STATE["mail_page"] = 0
                 img_bytes = base64.b64decode(body["image_base64"]) if "image_base64" in body else None
                 frame, fhash = render_current_state(image_bytes=img_bytes)
+                mode_changed = STATE.get("mode") != prev_mode
 
-            threading.Thread(target=_notify_e290_live_push, args=(frame, fhash), daemon=True).start()
+            threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, mode_changed), daemon=True).start()
             self._send(200, json.dumps({"ok": True, "frame_hash": fhash}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/pomodoro":
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                with LOCK:
+                    prev_mode = STATE.get("mode")
+                    STATE["mode"] = "pomodoro"
+                    p = _apply_pomodoro_action(
+                        action=str(body.get("action", "toggle")),
+                        minutes=body.get("minutes"),
+                        label=body.get("label"),
+                    )
+                    frame, fhash = render_current_state()
+                    mode_changed = prev_mode != "pomodoro"
+                threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, mode_changed), daemon=True).start()
+                self._send(200, json.dumps({"ok": True, "pomodoro": p, "frame_hash": fhash}, ensure_ascii=False).encode(), "application/json")
+            except Exception as exc:
+                self._send(400, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/meshtastic":
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                with LOCK:
+                    prev_mode = STATE.get("mode")
+                    STATE["mode"] = "meshtastic"
+                    STATE["meshtastic"] = {
+                        "sender": str(body.get("sender") or "Unknown"),
+                        "channel": str(body.get("channel") or "Mesh"),
+                        "text": str(body.get("text") or ""),
+                        "snr": str(body.get("snr") or ""),
+                        "rx_time": str(body.get("rx_time") or datetime.now().strftime("%H:%M")),
+                    }
+                    frame, fhash = render_current_state()
+                    mode_changed = prev_mode != "meshtastic"
+                threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, mode_changed), daemon=True).start()
+                self._send(200, json.dumps({"ok": True, "frame_hash": fhash}, ensure_ascii=False).encode(), "application/json")
+            except Exception as exc:
+                self._send(400, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/ota":
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            if not raw or len(raw) < 10000:
+                self._send(400, json.dumps({"ok": False, "error": "Invalid firmware.bin"}).encode(), "application/json")
+                return
+            try:
+                boundary = "----E290OTABoundary987654321"
+                mp = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="firmware"; filename="firmware.bin"\r\n'
+                    f"Content-Type: application/octet-stream\r\n\r\n"
+                ).encode("utf-8") + raw + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://{ip}/update",
+                    data=mp,
+                    method="POST",
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    resp_txt = resp.read().decode("utf-8", errors="replace")
+                self._send(200, json.dumps({"ok": True, "response": resp_txt}).encode(), "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
             return
 
         if parsed.path == "/api/siri":
@@ -588,8 +1069,6 @@ class E290Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/hook":
-            # Universal AI Coding Agent / Home Assistant / Webhook notification endpoint
-            # Accepts Claude Code Stop/Notification hooks, Cursor/Antigravity/Home Assistant JSON
             try:
                 payload = json.loads(raw.decode("utf-8")) if raw else {}
                 hook_event = str(payload.get("hook_event_name") or payload.get("event") or "").strip()
@@ -635,7 +1114,7 @@ class E290Handler(BaseHTTPRequestHandler):
             with LOCK:
                 STATE["mode"] = "image"
                 frame, fhash = render_current_state(image_bytes=raw)
-            threading.Thread(target=_notify_e290_live_push, args=(frame, fhash), daemon=True).start()
+            threading.Thread(target=_notify_e290_live_push, args=(frame, fhash, True), daemon=True).start()
             self._send(200, json.dumps({"ok": True, "frame_hash": fhash}).encode(), "application/json")
             return
 
@@ -643,7 +1122,7 @@ class E290Handler(BaseHTTPRequestHandler):
 
 
 def _background_cache_warmer() -> None:
-    """Keep Apple Calendar, Weather & Apple Mail caches warm so E290 responds instantly."""
+    """Keep Calendar, Weather, Mail & GitHub caches warm so E290 responds in <30ms."""
     while True:
         try:
             apple_calendar.fetch_weather(STATE.get("city", ""), ttl_seconds=900)
@@ -655,6 +1134,12 @@ def _background_cache_warmer() -> None:
             pass
         try:
             apple_calendar.fetch_unread_emails(max_items=12, ttl_seconds=180)
+        except Exception:
+            pass
+        try:
+            repo = STATE.get("github_repo", "")
+            if repo:
+                fetch_github_stats(repo, ttl_seconds=300)
         except Exception:
             pass
         time.sleep(120)

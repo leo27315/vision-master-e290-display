@@ -6,21 +6,24 @@
 
 [English](README.md) | [简体中文](README_ZH.md)
 
-将 **Heltec Vision Master E290**（ESP32-S3 + 2.9 寸 296×128 墨水屏）变成开源、零云端依赖的 **AI 编程助手实时副屏**、桌面信息看板与 **0 耗电离线铭牌**，支持 **Chrome 浏览器 20 秒一键刷机** 与 **Wi-Fi 无线 OTA 升级**。
+将 **Heltec Vision Master E290**（ESP32-S3 + 2.9 寸 296×128 墨水屏）变成开源、零云端依赖的 **AI 编程助手实时副屏**、**GitHub Star 实时计数器**、**无闪局刷番茄钟**、**Meshtastic 桌面伴侣** 与 **0 耗电离线铭牌**，支持 **Chrome 浏览器 20 秒一键刷机** 与 **Wi-Fi 无线 OTA 升级**。
 
-## v2.0 核心特性
+| GitHub Star 实时计数 | 无闪局刷番茄钟 | AI Agent 通知 Hook | Meshtastic 桌面桥接 |
+| :---: | :---: | :---: | :---: |
+| ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![AI Hook](docs/images/card-ai-hook.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
-- **约 0.5 秒无黑闪局部快刷**：内置 E290 局部刷新波形，切页与推消息丝滑不闪屏；每 8 次自动执行 1 次全刷彻底清除残影。
-- **1 秒实时推屏 & AI Agent 通知 Hook**：内置 `POST /api/hook` 接口与现成脚本，无缝接入 **Claude Code**、**Cursor**、**Antigravity**、CI 与 **Home Assistant**，长任务跑完桌面墨水屏 1 秒弹窗提醒。
-- **网页一键刷机 & Wi-Fi OTA 无线升级**：访问 [网页刷机页](https://leo27315.github.io/vision-master-e290-display/) 直接刷机，后续更新直接在浏览器打开 `http://<设备IP>/update` 上传 `firmware.bin` 无线升级，再也不用插线。
-- **双模式（插电常驻秒刷 / 电池深睡省电）**：
-  - *常驻在线模式（默认）*：240 MHz + 满血 Wi-Fi + 60 秒硬件看门狗，断网自动重连，按键 0 延迟响应，1 秒实时推屏。
-  - *深睡省电模式*：定时唤醒拉图，支持错峰供电与外出无网静默保屏。
-- **Captive Portal 离线铭牌 / 挪车牌 / 露营卡**：随时长按 `C` 键 > 1.8 秒开启 `AGY-E290-Setup` 热点，手机连上自动弹出页面（`http://192.168.4.1`），支持中文字幕与图片抖动，0 耗电定格显示。
-- **跨平台服务端（Docker / macOS / Linux / Windows）**：
-  - 支持通用 **`.ics` 日历订阅链接**（Google / iCloud / Nextcloud）以及原生 macOS Apple 日历；
-  - 支持通用 IMAP 邮箱与 macOS Apple Mail（机身 `P` 键可逐封展开阅读邮件正文）；
-  - 支持双 Wi-Fi（家里 + 公司/热点）自动切换 + mDNS 自动发现与 IP 缓存兜底。
+## v2.1 核心特性
+
+- **像素级自适应防残影刷新**：ESP32 端实时比对前后帧差异——同页小变化（`<12%`，如番茄钟/时钟跳动）走 **~0.5 秒无闪局刷**；换页或大面积变化自动执行**干净全刷**（且每 4 次局刷自动穿插 1 次全刷），彻底告别局部残影。
+- **五大极客桌面卡片**：
+  - **GitHub Live Star 计数器**：实时展示任意仓库 Star / Fork / Issue / Watch 数据；
+  - **番茄钟专注倒计时**：大号 `MM:SS` + 进度条，机身 `P` 键直接开始/暂停，局刷丝滑不闪屏；
+  - **AI 编程助手通知 Hook（`POST /api/hook`）**：无缝接入 **Claude Code**、**Cursor**、**Antigravity** 与 **Home Assistant**；
+  - **Meshtastic 桌面副屏桥接（`integrations/meshtastic-bridge.py`）**：将串口/局域网 Meshtastic 节点收到的私密消息与 SNR 实时同步上屏；
+  - **日历天气 / 未读邮件 / 交互待办 / 抖动图片 / 0 耗电离线铭牌**。
+- **全新深色 Web Control Studio（`http://localhost:8790`）**：296×128 实景边框模拟器、在线遥测（固件/电量/RSSI/刷新差值）、交互式待办打勾、拖图实时 Floyd-Steinberg 抖动预览，以及**网页一键无线 OTA 升级**。
+- **智能电池续航与夜间自动深睡**：黄金省电调优（`160 MHz + 15 dBm + WIFI_PS_MIN_MODEM` + 射频/墨水屏错峰 + 0ms mDNS 缓存），拔线稳定不掉线不重启；支持可配置**夜间自动深睡时段**与**低电深睡保护（<3.42V）**。
+- **网页一键刷机 & Captive Portal 配网**：访问 [网页刷机页](https://leo27315.github.io/vision-master-e290-display/) 浏览器直刷；长按 `C` 键 > 1.8 秒开启 `AGY-E290-Setup` 热点（`http://192.168.4.1`）自动弹窗配双 Wi-Fi 或定格离线铭牌。
 
 ---
 

@@ -496,6 +496,192 @@ def render_mail_detail(
     return to_mono_image(img, dither=False)
 
 
+def render_github(
+    repo: str = "leo27315/vision-master-e290-display",
+    stats: Optional[dict] = None,
+    battery_pct: Optional[int] = None,
+) -> Image.Image:
+    img, draw = _new_canvas()
+    f_hdr = _load_font(12, bold=True)
+    f_big = _load_font(34, bold=True)
+    f_med = _load_font(13, bold=True)
+    f_sm = _load_font(11, bold=False)
+    f_xs = _load_font(10, bold=False)
+
+    # Top black header bar
+    draw.rectangle([0, 0, WIDTH - 1, 22], fill=0)
+    draw.text((8, 4), "★ GITHUB LIVE", fill=255, font=f_hdr)
+    now_str = datetime.now().strftime("%H:%M")
+    right_x = WIDTH - 6
+    if battery_pct is not None:
+        right_x -= 22
+        _draw_battery(draw, right_x + 2, 7, battery_pct, inverted=True)
+        right_x -= 4
+    tw = _text_width(draw, now_str, f_sm)
+    draw.text((right_x - tw, 5), now_str, fill=255, font=f_sm)
+
+    st = stats or {}
+    stars = st.get("stars")
+    forks = st.get("forks", 0)
+    issues = st.get("issues", 0)
+    watchers = st.get("watchers", 0)
+    err = st.get("error")
+
+    def _fmt(n: int) -> str:
+        if n >= 10000:
+            return f"{n / 1000:.1f}k"
+        if n >= 1000:
+            return f"{n / 1000:.2f}k"
+        return str(n)
+
+    # Left Hero Star Box (x: 0..136)
+    if stars is not None:
+        star_txt = _fmt(int(stars))
+        sw = _text_width(draw, star_txt, f_big)
+        draw.text((max(8, (136 - sw) // 2), 34), star_txt, fill=0, font=f_big)
+        sub_lbl = "★ STARS"
+        lw = _text_width(draw, sub_lbl, f_med)
+        draw.text((max(8, (136 - lw) // 2), 78), sub_lbl, fill=0, font=f_med)
+    else:
+        draw.text((12, 46), "Syncing...", fill=0, font=_load_font(16, bold=True))
+        if err:
+            draw.text((12, 72), _truncate(draw, str(err), f_xs, 120), fill=0, font=f_xs)
+
+    # Vertical divider
+    draw.line([(138, 22), (138, 110)], fill=0, width=2)
+
+    # Right Repo & Metrics Panel (x: 146..290)
+    parts = (repo or "").split("/", 1)
+    owner = parts[0] if len(parts) == 2 else ""
+    name = parts[1] if len(parts) == 2 else repo
+    if owner:
+        draw.text((146, 28), _truncate(draw, owner + "/", f_xs, 144), fill=0, font=f_xs)
+    draw.text((146, 42), _truncate(draw, name or "repo", f_med, 144), fill=0, font=f_med)
+    draw.line([(146, 61), (WIDTH - 8, 61)], fill=0, width=1)
+
+    draw.text((146, 66), f"Forks:  {forks}", fill=0, font=f_sm)
+    draw.text((146, 81), f"Issues: {issues}", fill=0, font=f_sm)
+    draw.text((146, 96), f"Watch:  {watchers}", fill=0, font=f_sm)
+
+    # Footer
+    draw.line([(6, 111), (WIDTH - 7, 111)], fill=0, width=1)
+    draw.text((8, 114), "C:切页面   P:刷新 Star 数据", fill=0, font=f_xs)
+    return to_mono_image(img, dither=False)
+
+
+def render_pomodoro(
+    pomo: Optional[dict] = None,
+    battery_pct: Optional[int] = None,
+) -> Image.Image:
+    img, draw = _new_canvas()
+    f_hdr = _load_font(12, bold=True)
+    f_big = _load_font(40, bold=True)
+    f_med = _load_font(13, bold=True)
+    f_sm = _load_font(11, bold=False)
+    f_xs = _load_font(10, bold=False)
+
+    p = pomo or {}
+    state = str(p.get("state", "idle")).upper()
+    phase = str(p.get("phase", "focus")).upper()
+    duration = max(60, int(p.get("duration_sec", 1500)))
+    rem = max(0, int(p.get("remaining_sec", duration)))
+    sessions = int(p.get("sessions", 0))
+    label = str(p.get("label") or ("专注中" if phase == "FOCUS" else "休息中"))
+
+    # Top header bar with crisp vector clock icon
+    draw.rectangle([0, 0, WIDTH - 1, 22], fill=0)
+    draw.ellipse([7, 5, 17, 15], outline=255, width=1)
+    draw.line([(12, 10), (12, 7)], fill=255, width=1)
+    draw.line([(12, 10), (15, 10)], fill=255, width=1)
+    draw.text((22, 4), "POMODORO", fill=255, font=f_hdr)
+
+    badge = "DONE!" if rem == 0 and state != "IDLE" else (state if state != "IDLE" else phase)
+    now_str = datetime.now().strftime("%H:%M")
+    right_x = WIDTH - 6
+    if battery_pct is not None:
+        right_x -= 22
+        _draw_battery(draw, right_x + 2, 7, battery_pct, inverted=True)
+        right_x -= 4
+    tw = _text_width(draw, now_str, f_sm)
+    right_x -= tw
+    draw.text((right_x, 5), now_str, fill=255, font=f_sm)
+
+    bw = _text_width(draw, badge, f_sm)
+    px2 = right_x - 6
+    px1 = px2 - bw - 8
+    draw.rounded_rectangle([px1, 3, px2, 19], radius=3, fill=255)
+    draw.text((px1 + 4, 4), badge, fill=0, font=f_sm)
+
+    # Big countdown MM:SS
+    mm, ss = divmod(rem, 60)
+    clock_str = f"{mm:02d}:{ss:02d}"
+    draw.text((12, 30), clock_str, fill=0, font=f_big)
+
+    # Right info block
+    draw.text((168, 34), _truncate(draw, label, f_med, 120), fill=0, font=f_med)
+    phase_zh = "专注计时" if phase == "FOCUS" else "短休恢复"
+    draw.text((168, 54), f"{phase_zh} · 已完成 {sessions} 轮", fill=0, font=f_sm)
+    draw.text((168, 72), "P: 开始/暂停  C: 切屏", fill=0, font=f_xs)
+
+    # Progress bar
+    pct = 0.0 if duration <= 0 else max(0.0, min(1.0, (duration - rem) / duration))
+    bar_x1, bar_y1, bar_x2, bar_y2 = 12, 92, WIDTH - 54, 108
+    draw.rectangle([bar_x1, bar_y1, bar_x2, bar_y2], outline=0, width=2, fill=255)
+    fill_w = int((bar_x2 - bar_x1 - 4) * pct)
+    if fill_w > 0:
+        draw.rectangle([bar_x1 + 2, bar_y1 + 2, bar_x1 + 2 + fill_w, bar_y2 - 2], fill=0)
+    draw.text((WIDTH - 46, 94), f"{int(pct * 100):3d}%", fill=0, font=f_sm)
+
+    # Footer
+    draw.line([(6, 113), (WIDTH - 7, 113)], fill=0, width=1)
+    draw.text((8, 115), "无闪局刷倒计时 · Vision Master E290", fill=0, font=f_xs)
+    return to_mono_image(img, dither=False)
+
+
+def render_meshtastic(
+    mesh: Optional[dict] = None,
+    battery_pct: Optional[int] = None,
+) -> Image.Image:
+    img, draw = _new_canvas()
+    f_hdr = _load_font(12, bold=True)
+    f_meta = _load_font(11, bold=True)
+    f_body = _load_font(14, bold=False)
+    f_xs = _load_font(10, bold=False)
+
+    m = mesh or {}
+    channel = str(m.get("channel") or "Private")
+    sender = str(m.get("sender") or "Waiting...")
+    text = str(m.get("text") or "未收到新消息，启动 meshtastic-bridge.py 自动同步上屏。")
+    snr = str(m.get("snr") or "")
+    rx_time = str(m.get("rx_time") or datetime.now().strftime("%H:%M"))
+
+    draw.rectangle([0, 0, WIDTH - 1, 22], fill=0)
+    draw.polygon([(12, 5), (17, 10), (12, 15), (7, 10)], outline=255, fill=255)
+    draw.text((22, 4), _truncate(draw, f"MESH · {channel}", f_hdr, 185), fill=255, font=f_hdr)
+
+    right_x = WIDTH - 6
+    if battery_pct is not None:
+        right_x -= 22
+        _draw_battery(draw, right_x + 2, 7, battery_pct, inverted=True)
+        right_x -= 4
+    tw = _text_width(draw, rx_time, f_xs)
+    draw.text((right_x - tw, 6), rx_time, fill=255, font=f_xs)
+
+    meta_line = f"From: {sender}" + (f"  ·  SNR {snr}" if snr else "")
+    draw.text((8, 26), _truncate(draw, meta_line, f_meta, WIDTH - 16), fill=0, font=f_meta)
+    draw.line([(6, 42), (WIDTH - 7, 42)], fill=0, width=1)
+
+    lines = _wrap_text(draw, text, f_body, max_width=WIDTH - 16, max_lines=3)
+    y = 48
+    for ln in lines:
+        draw.text((8, y), ln, fill=0, font=f_body)
+        y += 20
+
+    draw.line([(6, 112), (WIDTH - 7, 112)], fill=0, width=1)
+    draw.text((8, 115), "Meshtastic Bridge · C: 切屏", fill=0, font=f_xs)
+    return to_mono_image(img, dither=False)
+
+
 def render_image_file(path_or_bytes) -> Image.Image:
     if isinstance(path_or_bytes, (bytes, bytearray)):
         import io

@@ -13,11 +13,12 @@
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
 
-#define FW_VERSION "2.0.1"
+#define FW_VERSION "2.1.0"
 
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
 static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
 static constexpr uint8_t  FAST_MAX_DIFF_PCT = 12;    // Auto full refresh when >=12% pixels change (prevents ghosting)
+static constexpr int      LOW_BAT_GUARD_MV = 3420;   // ~13% LiPo guard -> deep sleep to protect battery
 
 // Heltec Vision Master E290 pins
 #define PIN_USER_BTN   21   // C / USER button on VME290 (active LOW, RTC GPIO)
@@ -629,11 +630,20 @@ String resolveServerUrl(const String& rawUrl, bool forceMdns = false) {
   return rawUrl;
 }
 
-bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
+uint32_t dynamicPollSec = 0; // Optional dynamic interval from server (e.g. 30s during Pomodoro)
+uint8_t lowBatHits = 0;
+
+bool pollServerAndRender(uint32_t& outSleepSec, uint32_t& outForceSleepSec, const char* btnAction = "") {
   outSleepSec = cfg.sleepSec;
+  outForceSleepSec = 0;
 
   int mv = readBatteryMv();
   int pct = mvToPercent(mv);
+  if (mv >= 2500 && mv <= LOW_BAT_GUARD_MV) {
+    lowBatHits++;
+  } else {
+    lowBatHits = 0;
+  }
 
   // Fresh WiFiClient per attempt avoids stale socket state; attempt 2 re-runs mDNS if DHCP IP changed
   int code = -1;
@@ -654,8 +664,8 @@ bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
     http.setReuse(false);
     http.setConnectTimeout(4000);
     http.setTimeout(8000);
-    const char* headerKeys[] = {"X-Frame-Hash", "X-Sleep-Seconds", "X-Refresh-Mode"};
-    http.collectHeaders(headerKeys, 3);
+    const char* headerKeys[] = {"X-Frame-Hash", "X-Sleep-Seconds", "X-Refresh-Mode", "X-Force-Sleep"};
+    http.collectHeaders(headerKeys, 4);
 
     if (!http.begin(client, url)) {
       Serial.println("[E290] http.begin failed");
@@ -666,7 +676,12 @@ bool pollServerAndRender(uint32_t& outSleepSec, const char* btnAction = "") {
     Serial.printf("[E290] Attempt %d HTTP %d (%s)\n", attempt, code, http.errorToString(code).c_str());
 
     if (http.hasHeader("X-Sleep-Seconds")) {
-      outSleepSec = (uint32_t)http.header("X-Sleep-Seconds").toInt();
+      uint32_t srvSleep = (uint32_t)http.header("X-Sleep-Seconds").toInt();
+      outSleepSec = srvSleep;
+      dynamicPollSec = (srvSleep >= 15 && srvSleep <= 3600) ? srvSleep : 0;
+    }
+    if (http.hasHeader("X-Force-Sleep")) {
+      outForceSleepSec = (uint32_t)http.header("X-Force-Sleep").toInt();
     }
 
     if (code == 304) {
@@ -833,13 +848,17 @@ void setup() {
   } else {
     esp_task_wdt_reset();
     uint32_t nextSleep = cfg.sleepSec;
-    lastPollOk = pollServerAndRender(nextSleep, wakeBtn);
+    uint32_t forceSleep = 0;
+    lastPollOk = pollServerAndRender(nextSleep, forceSleep, wakeBtn);
     esp_task_wdt_reset();
     if (!lastPollOk) {
       failCount++;
     }
     if (!cfg.stayAwake) {
       goDeepSleep(nextSleep);
+    } else if (forceSleep > 0 && wakeBtn[0] == '\0') {
+      Serial.printf("[E290] Night auto-sleep requested (%lu s)\n", (unsigned long)forceSleep);
+      goDeepSleep(forceSleep);
     }
   }
 
@@ -861,8 +880,8 @@ void loop() {
     lastWifiCheckMs = millis();
     Serial.println("[E290] Wi-Fi lost, reconnecting...");
     if (connectHomeWiFi()) {
-      uint32_t s = cfg.sleepSec;
-      lastPollOk = pollServerAndRender(s, "");
+      uint32_t s = cfg.sleepSec, fs = 0;
+      lastPollOk = pollServerAndRender(s, fs, "");
       lastPollMs = millis();
     }
   }
@@ -880,8 +899,8 @@ void loop() {
     } else if (millis() - t0 >= 40) {
       Serial.println("[E290] Button C pressed -> switching mode");
       if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
-        uint32_t s = cfg.sleepSec;
-        lastPollOk = pollServerAndRender(s, "c");
+        uint32_t s = cfg.sleepSec, fs = 0;
+        lastPollOk = pollServerAndRender(s, fs, "c");
         lastPollMs = millis();
       }
     }
@@ -896,19 +915,28 @@ void loop() {
     if (millis() - t0 >= 40) {
       Serial.println("[E290] Button P pressed -> refreshing");
       if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
-        uint32_t s = cfg.sleepSec;
-        lastPollOk = pollServerAndRender(s, "p");
+        uint32_t s = cfg.sleepSec, fs = 0;
+        lastPollOk = pollServerAndRender(s, fs, "p");
         lastPollMs = millis();
       }
     }
   }
 
-  // Periodic sync: normal interval on success, fast 30s auto-recovery if Mac was asleep
-  uint32_t intervalMs = lastPollOk ? ((cfg.sleepSec > 0 ? cfg.sleepSec : 300) * 1000UL) : 30000UL;
+  // Periodic sync: dynamic interval (e.g. 30s Pomodoro) or configured interval, 30s retry if Mac slept
+  uint32_t baseSec = (dynamicPollSec > 0) ? dynamicPollSec : (cfg.sleepSec > 0 ? cfg.sleepSec : 300);
+  uint32_t intervalMs = lastPollOk ? (baseSec * 1000UL) : 30000UL;
   if (WiFi.status() == WL_CONNECTED && millis() - lastPollMs >= intervalMs) {
-    uint32_t s = cfg.sleepSec;
-    lastPollOk = pollServerAndRender(s, "");
+    uint32_t s = cfg.sleepSec, fs = 0;
+    lastPollOk = pollServerAndRender(s, fs, "");
     lastPollMs = millis();
+    if (fs > 0) {
+      Serial.printf("[E290] Entering scheduled night deep-sleep (%lu s)\n", (unsigned long)fs);
+      goDeepSleep(fs);
+    }
+    if (lowBatHits >= 2) {
+      Serial.println("[E290] Low battery guard triggered -> deep sleep 3600s (press C/P to wake)");
+      goDeepSleep(3600);
+    }
   }
   delay(10);
 }

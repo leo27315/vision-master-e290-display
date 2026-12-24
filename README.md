@@ -7,27 +7,29 @@
 
 [English](README.md) | [简体中文](README_ZH.md)
 
-Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an open-source, **sub-second wireless AI coding monitor**, smart desk dashboard, and **zero-power offline badge** — no vendor cloud, no subscription, and **1-Click Browser Flashing** in 20 seconds.
+Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an open-source, **sub-second wireless AI coding monitor**, live **GitHub Star Counter**, flicker-free **Pomodoro focus timer**, **Meshtastic desktop companion**, and **zero-power offline badge** — no vendor cloud, no subscription, and **1-Click Browser Flashing** in 20 seconds.
+
+| GitHub Live Stars | Flicker-Free Pomodoro | AI Coding Hook | Meshtastic Bridge |
+| :---: | :---: | :---: | :---: |
+| ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![AI Hook](docs/images/card-ai-hook.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
 ---
 
-## Why This Project?
+## Why This Project? (`v2.1`)
 
 Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life:
 
-- **~0.5s Flicker-Free Fast Refresh (`v2.0`)**: Uses the E290's partial-refresh LUT for crisp, instant updates, with an automatic full clean pass every 8 refreshes to prevent ghosting.
-- **1-Second Live Push & AI Coding Hooks**: Drop-in `POST /api/hook` endpoint + ready-to-use scripts for **Claude Code**, **Cursor**, **Antigravity**, CI pipelines, and **Home Assistant** — get a physical desk notification the instant your long AI task or build finishes.
-- **1-Click Browser Web Flasher & Web OTA**: Flash directly from Chrome/Edge via [Web Flasher](https://leo27315.github.io/vision-master-e290-display/), then update wirelessly anytime at `http://<e290-ip>/update`.
-- **Dual Mode (Always-On Desk / Battery Deep-Sleep)**:
-  - *Always-On Mode (default)*: 240 MHz Wi-Fi stay-awake, 60s hardware watchdog, auto-reconnect, instant `C/P` buttons, `<1s` live push.
-  - *Deep-Sleep Mode*: Periodic polling with staggered Wi-Fi/E-Ink power and silent screen preservation when away from Wi-Fi.
-- **Zero-Power Offline Badge / Camping & Parking Card**: Hold `C` (>1.8s) anywhere to launch the built-in `AGY-E290-Setup` **Captive Portal** (`http://192.168.4.1`) — type any Chinese/English text or pick a phone photo (in-browser Floyd-Steinberg dithering) and freeze it at **0 mW** until woken.
-- **Cross-Platform Companion Server (Docker / Linux / macOS / Windows)**:
-  - Built-in Web UI (`http://localhost:8790`), CLI, and JSON API
-  - **Calendar**: Cross-platform `.ics` URL (Google Calendar / iCloud / Nextcloud) + native macOS Apple Calendar
-  - **Mail**: Generic IMAP or native macOS Apple Mail (browse & read unread email bodies right on the E290 with the `P` button!)
-  - **Weather**: Live weather via `wttr.in`
-  - **Dual Wi-Fi + mDNS**: Store Home + Office/Hotspot Wi-Fi credentials with automatic `.local` discovery & cached IP fallback
+- **Pixel-Diff Adaptive Anti-Ghosting Refresh (`v2.1`)**: Compares consecutive 1-bit frames on-chip — small updates (`<12%` changed, e.g. Pomodoro timer ticks or clock) use **~0.5s flicker-free partial refresh**, while page switches / large changes automatically trigger a **crisp full refresh** (plus a full clean pass every 4 partial updates) for **zero ghosting**.
+- **Built-in Developer & Maker Cards**:
+  - **GitHub Live Star Counter**: Track any repository's real-time Stars, Forks, Issues & Watchers on your desk.
+  - **Pomodoro Focus Timer**: Giant `MM:SS` countdown + progress bar with `<1s` partial ticks and physical `P`-button Start/Pause.
+  - **AI Coding Agent Hooks (`POST /api/hook`)**: Drop-in scripts for **Claude Code**, **Cursor**, **Antigravity**, CI pipelines, and **Home Assistant**.
+  - **Meshtastic Desktop Companion (`integrations/meshtastic-bridge.py`)**: Stream incoming Meshtastic channel/DM text messages (with sender & SNR) straight onto your E290.
+- **Modern Web Control Studio (`http://localhost:8790`)**: Realistic 296×128 E-Ink bezel simulator, live hardware telemetry (FW, RSSI, battery mV/%, refresh diff %), interactive Todo checkboxes, drag-and-drop Floyd-Steinberg photo dithering preview, and **1-Click Wireless OTA** straight from the browser.
+- **Smart Battery Endurance & Night Auto-Sleep**: Tuned to **160 MHz + 15 dBm + `WIFI_PS_MIN_MODEM`** with staggered Wi-Fi/E-Ink charge-pump power and **0 ms cached mDNS** (zero brownouts on battery!), plus configurable **Night Auto-Sleep** (`X-Force-Sleep`) and **low-battery deep-sleep guard** (`<3.42V`).
+- **1-Click Browser Web Flasher & Web OTA**: Flash directly from Chrome/Edge via [Web Flasher](https://leo27315.github.io/vision-master-e290-display/), then update wirelessly anytime via the Studio or `http://<e290-ip>/update`.
+- **Zero-Power Offline Badge / Camping & Parking Card**: Hold `C` (>1.8s) anywhere to launch the built-in `AGY-E290-Setup` **Captive Portal** (`http://192.168.4.1`) — freeze any Chinese/English text or phone photo at **0 mW** until woken.
+- **Cross-Platform Companion Server (Docker / Linux / macOS / Windows)**: Generic `.ics` calendar URLs + Apple Calendar, generic IMAP + Apple Mail (read full email bodies with `P` button), `wttr.in` weather, and Dual Wi-Fi roaming (Home + Office).
 
 ---
 
