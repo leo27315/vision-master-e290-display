@@ -29,43 +29,72 @@ MAIL_CONFIG_FILE = Path(__file__).resolve().parent.parent / "data" / "mail_confi
 
 
 def _fetch_ics_calendar(ics_url: str, max_events: int = 5) -> list[dict]:
-    """Cross-platform lightweight iCalendar (.ics) URL parser for Linux/Docker/Windows/macOS."""
-    req = urllib.request.Request(ics_url, headers={"User-Agent": "E290-Display/2.0"})
-    with urllib.request.urlopen(req, timeout=8) as resp:
+    """Cross-platform lightweight iCalendar (.ics / webcal://) URL parser for Linux/Docker/Windows/macOS."""
+    url = ics_url.strip()
+    if url.lower().startswith("webcal://"):
+        url = "https://" + url[9:]
+    req = urllib.request.Request(url, headers={"User-Agent": "E290-Display/2.2"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
         text = resp.read().decode("utf-8", errors="replace")
     # Unfold folded ICS lines (RFC 5545)
     text = re.sub(r"\r?\n[ \t]", "", text)
     now = datetime.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    window_end = today_start + timedelta(days=2)
+    window_end = today_start + timedelta(days=3)
+    utc_offset = datetime.now() - datetime.utcnow()
 
     parsed: list[tuple[datetime, dict]] = []
+    seen: set[tuple[str, str]] = set()
     for block in text.split("BEGIN:VEVENT")[1:]:
         body = block.split("END:VEVENT", 1)[0]
         m_dt = re.search(r"^DTSTART[^:]*:([^\r\n]+)", body, flags=re.M)
         m_sum = re.search(r"^SUMMARY[^:]*:([^\r\n]+)", body, flags=re.M)
+        m_rrule = re.search(r"^RRULE:([^\r\n]+)", body, flags=re.M)
         if not m_dt or not m_sum:
             continue
         raw_dt = m_dt.group(1).strip()
-        summary = m_sum.group(1).strip().replace("\\,", ",").replace("\\n", " ")
+        summary = m_sum.group(1).strip().replace("\\,", ",").replace("\\n", " ").replace("\\;", ";")
         all_day = len(raw_dt) == 8 and raw_dt.isdigit()
         try:
             if all_day:
                 dt = datetime.strptime(raw_dt, "%Y%m%d")
             elif raw_dt.endswith("Z"):
-                dt = datetime.strptime(raw_dt, "%Y%m%dT%H%M%SZ") + (datetime.now() - datetime.utcnow())
+                dt = datetime.strptime(raw_dt, "%Y%m%dT%H%M%SZ") + utc_offset
             else:
                 dt = datetime.strptime(raw_dt[:15], "%Y%m%dT%H%M%S")
         except ValueError:
             continue
+
+        # Handle simple recurring events (DAILY / WEEKLY / YEARLY) projecting into [today_start, window_end)
+        occ_dates: list[datetime] = []
         if today_start <= dt < window_end:
-            is_today = dt.date() == now.date()
+            occ_dates.append(dt)
+        elif m_rrule and dt < window_end:
+            rrule = m_rrule.group(1).upper()
+            for d_off in range(3):
+                cand_day = today_start + timedelta(days=d_off)
+                if cand_day.date() < dt.date():
+                    continue
+                if "FREQ=DAILY" in rrule:
+                    occ_dates.append(cand_day.replace(hour=dt.hour, minute=dt.minute, second=dt.second))
+                elif "FREQ=WEEKLY" in rrule and cand_day.weekday() == dt.weekday():
+                    occ_dates.append(cand_day.replace(hour=dt.hour, minute=dt.minute, second=dt.second))
+                elif "FREQ=YEARLY" in rrule and (cand_day.month, cand_day.day) == (dt.month, dt.day):
+                    occ_dates.append(cand_day.replace(hour=dt.hour, minute=dt.minute, second=dt.second))
+
+        for occ in occ_dates:
+            day_diff = (occ.date() - now.date()).days
+            if day_diff < 0:
+                continue
             if all_day:
-                t_str = "全天" if is_today else "明·全天"
+                t_str = "全天" if day_diff == 0 else ("明·全天" if day_diff == 1 else occ.strftime("%m/%d"))
             else:
-                hhmm = dt.strftime("%H:%M")
-                t_str = hhmm if is_today else f"明{hhmm}"
-            parsed.append((dt, {"time": t_str, "title": summary}))
+                hhmm = occ.strftime("%H:%M")
+                t_str = hhmm if day_diff == 0 else (f"明{hhmm}" if day_diff == 1 else occ.strftime("%m/%d"))
+            key = (t_str, summary)
+            if key not in seen:
+                seen.add(key)
+                parsed.append((occ, {"time": t_str, "title": summary}))
     parsed.sort(key=lambda x: x[0])
     return [ev for _, ev in parsed[:max_events]]
 
