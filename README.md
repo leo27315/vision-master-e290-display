@@ -121,9 +121,19 @@ curl -X POST http://localhost:8790/api/hook \
 
 | Button | GPIO | Short Press | Long Press / Combo |
 | :--- | :--- | :--- | :--- |
-| **`C` (USER)** | `GPIO 21` | Cycle screens: `AI Brief → Calendar & Weather → Unread Mail → Todo` (exits email body view) | Hold `> 1.8s` to launch `AGY-E290-Setup` Captive Portal & Offline Badge |
-| **`P` (BOOT)** | `GPIO 0` | Open/cycle unread email bodies & pages in Mail mode; force refresh in other modes | Hold `P` + tap `RST` for USB download mode |
+| **`C` (USER)** | `GPIO 21` | Cycle screens: `AI Brief → Calendar & Weather → Unread Mail → Todo → GitHub Stars → Pomodoro` | Hold `> 1.8s` to launch `AGY-E290-Setup` Captive Portal & Offline Badge |
+| **`P` (BOOT)** | `GPIO 0` | Mail: open/cycle bodies; Pomodoro: Start/Pause; GitHub: refresh stars; others: refresh | Hold `P` + tap `RST` for USB download mode |
 | **`RST`** | `EN` | Hardware reset | — |
+
+### Optional Two-Way Serial Bridges (Meshtastic / MeshCore)
+Display incoming messages from a USB-connected node on your E290 and send replies directly from the Web Control Studio (`http://localhost:8790`):
+```bash
+# Meshtastic USB node -> E290 (pip install meshtastic pypubsub)
+python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+
+# MeshCore / WhisperOS USB node -> E290 (pip install meshcore)
+python3 integrations/meshcore-bridge.py --port /dev/cu.usbmodem2101
+```
 
 ---
 
@@ -151,6 +161,10 @@ python3 server/e290_cli.py image /path/to/photo.png
 If this project gave your Heltec E290 a second life or saved you hours of tinkering:
 - Give the repo a **⭐ Star** on GitHub — it really helps!
 - Want to support ongoing development (more E-Ink boards, Home Assistant / MQTT plugins, themes)? Check out the **Sponsor** button at the top of the repository once enabled.
+
+## Disclaimer & Radio Compliance
+
+This firmware operates **strictly over local Wi-Fi** (the onboard SX1262 LoRa transceiver is completely unused and disabled). Optional third-party USB serial bridge scripts in `integrations/` are desktop display utilities only; users who operate external radio hardware are solely responsible for complying with local radio frequency, power, and licensing regulations.
 
 ## License
 

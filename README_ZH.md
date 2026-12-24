@@ -54,9 +54,19 @@
 
 | 按键 | 引脚 | 短按 | 长按 / 组合键 |
 | :--- | :--- | :--- | :--- |
-| **`C` (USER)** | `GPIO 21` | 循环切换：`消息 → 日程天气 → 未读邮件 → 待办`（邮件正文页返回列表） | 长按 `> 1.8s` 开启 `AGY-E290-Setup` 配网与离线铭牌热点 |
-| **`P` (BOOT)** | `GPIO 0` | 邮件页展开/切换下一封正文与翻页；其他页强制刷新 | 按住 `P` + 点 `RST` 进 USB 烧录模式 |
+| **`C` (USER)** | `GPIO 21` | 循环切换：`AI看板 → 日程天气 → 未读邮件 → 待办 → GitHub Star → 番茄钟` | 长按 `> 1.8s` 开启 `AGY-E290-Setup` 配网与离线铭牌热点 |
+| **`P` (BOOT)** | `GPIO 0` | 邮件页展开/翻页；番茄钟页开始/暂停；GitHub 页刷新 Star；其他页强制刷新 | 按住 `P` + 点 `RST` 进 USB 烧录模式 |
 | **`RST`** | `EN` | 硬件复位 | — |
+
+### 可选扩展：USB 串口桌面消息桥接（Meshtastic / MeshCore）
+将插在电脑上的第三方节点收到的文字同步到 E290，并支持在网页控制台（`http://localhost:8790`）直接回复：
+```bash
+# Meshtastic 双向桥接 (pip install meshtastic pypubsub)
+python3 integrations/meshtastic-bridge.py --port /dev/cu.usbmodem2101
+
+# MeshCore / WhisperOS 双向桥接 (pip install meshcore)
+python3 integrations/meshcore-bridge.py --port /dev/cu.usbmodem2101
+```
 
 ---
 
@@ -70,6 +80,10 @@
 ```
 
 更多 CLI 命令、接口文档与英文说明请参阅 [README.md](README.md)。
+
+## 合规与免责声明
+
+本项目固件**仅通过局域网 Wi-Fi 通信**，未启用亦不发射任何板载 SX1262 LoRa 射频信号。`integrations/` 目录下的可选串口桥接脚本仅用于本地桌面显示与交互；如您自行搭配外部无线电设备使用，请务必严格遵守所在国家/地区的无线电频率、发射功率与相关法律法规。
 
 ## 开源协议
 
