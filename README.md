@@ -15,11 +15,13 @@ Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an
 
 ---
 
-## Why This Project? (`v2.1`)
+## Why This Project? (`v2.2`)
 
 Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life:
 
-- **Pixel-Diff Adaptive Anti-Ghosting Refresh (`v2.1`)**: Compares consecutive 1-bit frames on-chip — small updates (`<12%` changed, e.g. Pomodoro timer ticks or clock) use **~0.5s flicker-free partial refresh**, while page switches / large changes automatically trigger a **crisp full refresh** (plus a full clean pass every 4 partial updates) for **zero ghosting**.
+- **On-Device 16-Slot Offline Flash Album (`LittleFS`, `v2.2`)**: Store up to **16 full 296×128 frames** (QR codes, photos, parking/camping cards, away badges) permanently in E290's built-in Flash. Flip through them **anywhere with zero Wi-Fi** by pressing `P` (or long-press `P` anytime!).
+- **BLE Presence Auto-Away Badge (`v2.2`)**: Built-in ESP32-S3 BLE scanner detects your smartwatch, fitness band, or BLE beacon — automatically switches your desk E290 to your custom **Away / DND badge** (Album Slot `#0`) when you walk away, and restores your live dashboard the moment you return!
+- **Pixel-Diff Adaptive Anti-Ghosting Refresh**: Compares consecutive 1-bit frames on-chip — small updates (`<12%` changed, e.g. Pomodoro timer ticks or clock) use **~0.5s flicker-free partial refresh**, while page switches / large changes automatically trigger a **crisp full refresh** (plus a full clean pass every 4 partial updates) for **zero ghosting**.
 - **Built-in Developer & Maker Cards**:
   - **GitHub Live Star Counter**: Track any repository's real-time Stars, Forks, Issues & Watchers on your desk.
   - **Pomodoro Focus Timer**: Giant `MM:SS` countdown + progress bar with `<1s` partial ticks and physical `P`-button Start/Pause.
@@ -122,7 +124,7 @@ curl -X POST http://localhost:8790/api/hook \
 | Button | GPIO | Short Press | Long Press / Combo |
 | :--- | :--- | :--- | :--- |
 | **`C` (USER)** | `GPIO 21` | Cycle screens: `AI Brief → Calendar & Weather → Unread Mail → Todo → GitHub Stars → Pomodoro` | Hold `> 1.8s` to launch `AGY-E290-Setup` Captive Portal & Offline Badge |
-| **`P` (BOOT)** | `GPIO 0` | Mail: open/cycle bodies; Pomodoro: Start/Pause; GitHub: refresh stars; others: refresh | Hold `P` + tap `RST` for USB download mode |
+| **`P` (BOOT)** | `GPIO 0` | Mail: open/cycle bodies; Pomodoro: Start/Pause; GitHub: refresh stars; **Offline: next Flash Album photo** | Hold `> 0.9s`: flip local Offline Flash Album anytime · Hold `P` + tap `RST`: USB download mode |
 | **`RST`** | `EN` | Hardware reset | — |
 
 ### Optional Two-Way Serial Bridges (Meshtastic / MeshCore)

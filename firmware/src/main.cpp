@@ -6,6 +6,10 @@
 #include <DNSServer.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <LittleFS.h>
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
 #include <esp_idf_version.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
@@ -13,12 +17,13 @@
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
 
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.2.0"
 
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
 static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
 static constexpr uint8_t  FAST_MAX_DIFF_PCT = 12;    // Auto full refresh when >=12% pixels change (prevents ghosting)
 static constexpr int      LOW_BAT_GUARD_MV = 3420;   // ~13% LiPo guard -> deep sleep to protect battery
+static constexpr int      ALBUM_MAX_SLOTS = 16;      // Up to 16 offline 296x128 frames in LittleFS (~75 KB)
 
 // Heltec Vision Master E290 pins
 #define PIN_USER_BTN   21   // C / USER button on VME290 (active LOW, RTC GPIO)
@@ -50,6 +55,14 @@ uint32_t totalRefreshCount = 0;
 RTC_DATA_ATTR char lastHash[24] = "";
 RTC_DATA_ATTR char lastServerIp[20] = "";
 RTC_DATA_ATTR uint8_t failCount = 0;
+RTC_DATA_ATTR int8_t rtcAlbumIdx = -1;
+
+bool fsReady = false;
+bool offlineAlbumPinned = false;
+bool bleInited = false;
+bool bleIsAway = false;
+uint8_t bleMissCount = 0;
+uint32_t lastBleScanMs = 0;
 
 struct Config {
   String ssid;
@@ -60,6 +73,10 @@ struct Config {
   String serverUrl2;
   uint32_t sleepSec;
   bool stayAwake;
+  bool bleEnabled;
+  String bleTarget;
+  int bleRssi;
+  int bleAwaySlot;
 } cfg;
 
 String activeServerUrl;
@@ -68,18 +85,39 @@ String activeServerUrl;
 
 void loadConfig() {
   prefs.begin("e290cfg", true);
-  cfg.ssid       = prefs.getString("ssid", "");
-  cfg.pass       = prefs.getString("pass", "");
-  cfg.serverUrl  = prefs.getString("url", DEFAULT_SERVER_URL);
-  cfg.ssid2      = prefs.getString("ssid2", "");
-  cfg.pass2      = prefs.getString("pass2", "");
-  cfg.serverUrl2 = prefs.getString("url2", DEFAULT_SERVER_URL);
-  cfg.sleepSec   = prefs.getUInt("sleep", 300);
-  cfg.stayAwake  = prefs.getBool("awake_v2", true); // Always-On USB desktop mode by default!
+  cfg.ssid        = prefs.getString("ssid", "");
+  cfg.pass        = prefs.getString("pass", "");
+  cfg.serverUrl   = prefs.getString("url", DEFAULT_SERVER_URL);
+  cfg.ssid2       = prefs.getString("ssid2", "");
+  cfg.pass2       = prefs.getString("pass2", "");
+  cfg.serverUrl2  = prefs.getString("url2", DEFAULT_SERVER_URL);
+  cfg.sleepSec    = prefs.getUInt("sleep", 300);
+  cfg.stayAwake   = prefs.getBool("awake_v2", true); // Always-On desktop mode by default
+  cfg.bleEnabled  = prefs.getBool("ble_on", false);
+  cfg.bleTarget   = prefs.getString("ble_tgt", "");
+  cfg.bleRssi     = prefs.getInt("ble_rssi", -82);
+  cfg.bleAwaySlot = prefs.getInt("ble_slot", 0);
   prefs.end();
   if (cfg.serverUrl.isEmpty()) cfg.serverUrl = DEFAULT_SERVER_URL;
   if (cfg.serverUrl2.isEmpty()) cfg.serverUrl2 = cfg.serverUrl;
   activeServerUrl = cfg.serverUrl;
+}
+
+void saveBleConfig(bool enabled, const String& target, int rssi, int awaySlot) {
+  cfg.bleEnabled = enabled;
+  cfg.bleTarget = target;
+  cfg.bleRssi = rssi;
+  cfg.bleAwaySlot = constrain(awaySlot, 0, ALBUM_MAX_SLOTS - 1);
+  prefs.begin("e290cfg", false);
+  prefs.putBool("ble_on", cfg.bleEnabled);
+  prefs.putString("ble_tgt", cfg.bleTarget);
+  prefs.putInt("ble_rssi", cfg.bleRssi);
+  prefs.putInt("ble_slot", cfg.bleAwaySlot);
+  prefs.end();
+  bleMissCount = 0;
+  if (!cfg.bleEnabled) {
+    bleIsAway = false;
+  }
 }
 
 void saveConfig(const String& ssid, const String& pass, const String& url,
@@ -208,6 +246,166 @@ void renderFrameBuffer(bool forceFull = false) {
     inFastMode = false;
   }
   esp_task_wdt_reset();
+}
+
+// ---- LittleFS Offline Multi-Photo Album (up to 16 frames) ----
+
+void albumInit() {
+  fsReady = LittleFS.begin(true);
+  if (fsReady) {
+    if (!LittleFS.exists("/album")) {
+      LittleFS.mkdir("/album");
+    }
+    Serial.println("[E290] LittleFS Offline Album mounted.");
+  } else {
+    Serial.println("[E290] LittleFS mount failed!");
+  }
+}
+
+String albumBinPath(int idx) { return "/album/" + String(idx) + ".bin"; }
+String albumTxtPath(int idx) { return "/album/" + String(idx) + ".txt"; }
+
+bool albumExists(int idx) {
+  return fsReady && idx >= 0 && idx < ALBUM_MAX_SLOTS && LittleFS.exists(albumBinPath(idx));
+}
+
+int albumCount() {
+  if (!fsReady) return 0;
+  int cnt = 0;
+  for (int i = 0; i < ALBUM_MAX_SLOTS; i++) {
+    if (LittleFS.exists(albumBinPath(i))) cnt++;
+  }
+  return cnt;
+}
+
+String albumGetTitle(int idx) {
+  if (!fsReady) return "";
+  File f = LittleFS.open(albumTxtPath(idx), "r");
+  if (!f) return "Slot #" + String(idx);
+  String t = f.readString();
+  f.close();
+  t.trim();
+  return t.isEmpty() ? ("Slot #" + String(idx)) : t;
+}
+
+int albumSave(int idx, const uint8_t* data, const String& title) {
+  if (!fsReady) return -1;
+  if (idx < 0 || idx >= ALBUM_MAX_SLOTS) {
+    idx = -1;
+    for (int i = 0; i < ALBUM_MAX_SLOTS; i++) {
+      if (!LittleFS.exists(albumBinPath(i))) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) idx = 0;
+  }
+  File f = LittleFS.open(albumBinPath(idx), "w");
+  if (!f) return -1;
+  size_t written = f.write(data, FRAME_SIZE);
+  f.close();
+  if (written != FRAME_SIZE) return -1;
+
+  File tf = LittleFS.open(albumTxtPath(idx), "w");
+  if (tf) {
+    String clean = title;
+    clean.replace("\"", "'");
+    clean.replace("\n", " ");
+    clean.trim();
+    if (clean.isEmpty()) clean = "Slot #" + String(idx);
+    tf.print(clean.substring(0, 32));
+    tf.close();
+  }
+  Serial.printf("[E290] Saved offline album slot %d (%s)\n", idx, title.c_str());
+  return idx;
+}
+
+bool albumDelete(int idx) {
+  if (!fsReady || idx < 0 || idx >= ALBUM_MAX_SLOTS) return false;
+  bool ok = LittleFS.remove(albumBinPath(idx));
+  LittleFS.remove(albumTxtPath(idx));
+  if (rtcAlbumIdx == idx) rtcAlbumIdx = -1;
+  return ok;
+}
+
+bool albumShow(int idx, bool forceFull = true) {
+  if (!albumExists(idx)) return false;
+  File f = LittleFS.open(albumBinPath(idx), "r");
+  if (!f) return false;
+  size_t got = f.read(frameBuf, FRAME_SIZE);
+  f.close();
+  if (got != FRAME_SIZE) return false;
+  rtcAlbumIdx = (int8_t)idx;
+  offlineAlbumPinned = true;
+  Serial.printf("[E290] Showing offline album slot %d (%s)\n", idx, albumGetTitle(idx).c_str());
+  renderFrameBuffer(forceFull);
+  return true;
+}
+
+bool albumShowNext() {
+  if (!fsReady) return false;
+  for (int step = 1; step <= ALBUM_MAX_SLOTS; step++) {
+    int cand = ((rtcAlbumIdx < 0 ? -1 : (int)rtcAlbumIdx) + step) % ALBUM_MAX_SLOTS;
+    if (albumExists(cand)) {
+      return albumShow(cand, true);
+    }
+  }
+  return false;
+}
+
+bool decodeFramePayload(const String& body, uint8_t* outBuf) {
+  if (body.length() == FRAME_SIZE) {
+    memcpy(outBuf, body.c_str(), FRAME_SIZE);
+    return true;
+  }
+  size_t outLen = 0;
+  int rc = mbedtls_base64_decode(
+    outBuf, FRAME_SIZE, &outLen,
+    reinterpret_cast<const unsigned char*>(body.c_str()), body.length()
+  );
+  return (rc == 0 && outLen == FRAME_SIZE);
+}
+
+// ---- On-Device BLE Presence Radar (Lazy Init) ----
+
+void ensureBleInit() {
+  if (!bleInited) {
+    BLEDevice::init("");
+    bleInited = true;
+    Serial.println("[E290] BLE stack initialized for presence radar.");
+  }
+}
+
+bool scanBleForTarget(int durationSec, int& outBestRssi) {
+  outBestRssi = -127;
+  if (cfg.bleTarget.isEmpty()) return false;
+  ensureBleInit();
+  esp_task_wdt_reset();
+
+  String needle = cfg.bleTarget;
+  needle.toLowerCase();
+
+  BLEScan* pScan = BLEDevice::getScan();
+  pScan->setActiveScan(true);
+  pScan->setInterval(120);
+  pScan->setWindow(80);
+  BLEScanResults found = pScan->start(durationSec, false);
+  bool matched = false;
+  for (int i = 0; i < found.getCount(); i++) {
+    BLEAdvertisedDevice dev = found.getDevice(i);
+    String mac = String(dev.getAddress().toString().c_str());
+    String name = String(dev.getName().c_str());
+    mac.toLowerCase();
+    name.toLowerCase();
+    int rssi = dev.getRSSI();
+    if (mac == needle || (!name.isEmpty() && name.indexOf(needle) >= 0)) {
+      if (rssi > outBestRssi) outBestRssi = rssi;
+      if (rssi >= cfg.bleRssi) matched = true;
+    }
+  }
+  pScan->clearResults();
+  esp_task_wdt_reset();
+  return matched;
 }
 
 void goDeepSleep(uint32_t seconds) {
@@ -448,6 +646,8 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
           lastHash[sizeof(lastHash) - 1] = '\0';
         }
         bool forceFull = server.hasHeader("X-Refresh-Mode") && server.header("X-Refresh-Mode") == "full";
+        offlineAlbumPinned = false;
+        bleIsAway = false;
         server.send(200, "text/plain", "OK");
         delay(30);
         Serial.printf("[E290] Live /push received (full=%d) -> refreshing screen!\n", forceFull ? 1 : 0);
@@ -456,6 +656,113 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
       }
     }
     server.send(400, "text/plain", "Expected 4736 bytes (raw or base64)");
+  });
+
+  // Offline Flash Album APIs (up to 16 frames in LittleFS)
+  server.on("/api/album", HTTP_GET, []() {
+    String json = "{\"max\":" + String(ALBUM_MAX_SLOTS) +
+                  ",\"count\":" + String(albumCount()) +
+                  ",\"active\":" + String((int)rtcAlbumIdx) +
+                  ",\"pinned\":" + String(offlineAlbumPinned ? "true" : "false") +
+                  ",\"slots\":[";
+    bool first = true;
+    for (int i = 0; i < ALBUM_MAX_SLOTS; i++) {
+      if (albumExists(i)) {
+        if (!first) json += ",";
+        first = false;
+        json += "{\"idx\":" + String(i) + ",\"title\":\"" + albumGetTitle(i) + "\"}";
+      }
+    }
+    json += "]}";
+    server.send(200, "application/json; charset=utf-8", json);
+  });
+
+  server.on("/api/album/save", HTTP_POST, []() {
+    if (!server.hasArg("plain")) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"empty body\"}");
+      return;
+    }
+    static uint8_t tmpBuf[FRAME_SIZE];
+    if (!decodeFramePayload(server.arg("plain"), tmpBuf)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid 4736-byte frame\"}");
+      return;
+    }
+    int reqIdx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+    String title = server.hasArg("title") ? server.arg("title") : "";
+    int savedIdx = albumSave(reqIdx, tmpBuf, title);
+    if (savedIdx < 0) {
+      server.send(500, "application/json", "{\"ok\":false,\"error\":\"LittleFS write failed\"}");
+      return;
+    }
+    server.send(200, "application/json", "{\"ok\":true,\"idx\":" + String(savedIdx) + ",\"count\":" + String(albumCount()) + "}");
+  });
+
+  server.on("/api/album/show", HTTP_POST, []() {
+    int idx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+    server.send(200, "application/json", "{\"ok\":true}");
+    delay(30);
+    if (idx >= 0) albumShow(idx, true);
+    else albumShowNext();
+  });
+
+  server.on("/api/album/delete", HTTP_POST, []() {
+    int idx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+    bool ok = albumDelete(idx);
+    server.send(200, "application/json", String("{\"ok\":") + (ok ? "true" : "false") + ",\"count\":" + String(albumCount()) + "}");
+  });
+
+  // BLE Presence Radar APIs
+  server.on("/api/ble/config", HTTP_GET, []() {
+    String json = "{";
+    json += "\"enabled\":" + String(cfg.bleEnabled ? "true" : "false") + ",";
+    json += "\"target\":\"" + cfg.bleTarget + "\",";
+    json += "\"rssi\":" + String(cfg.bleRssi) + ",";
+    json += "\"away_slot\":" + String(cfg.bleAwaySlot) + ",";
+    json += "\"is_away\":" + String(bleIsAway ? "true" : "false");
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/api/ble/config", HTTP_POST, []() {
+    bool en = server.hasArg("enabled") ? (server.arg("enabled") == "1" || server.arg("enabled") == "true") : cfg.bleEnabled;
+    String tgt = server.hasArg("target") ? server.arg("target") : cfg.bleTarget;
+    int rssi = server.hasArg("rssi") ? server.arg("rssi").toInt() : cfg.bleRssi;
+    int slot = server.hasArg("away_slot") ? server.arg("away_slot").toInt() : cfg.bleAwaySlot;
+    tgt.trim();
+    saveBleConfig(en, tgt, rssi, slot);
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.on("/api/ble/scan", HTTP_GET, []() {
+    ensureBleInit();
+    esp_task_wdt_reset();
+    BLEScan* pScan = BLEDevice::getScan();
+    pScan->setActiveScan(true);
+    pScan->setInterval(120);
+    pScan->setWindow(80);
+    BLEScanResults found = pScan->start(3, false);
+
+    String json = "{\"devices\":[";
+    bool first = true;
+    int total = found.getCount();
+    int emitted = 0;
+    for (int i = 0; i < total && emitted < 24; i++) {
+      BLEAdvertisedDevice dev = found.getDevice(i);
+      String name = String(dev.getName().c_str());
+      String mac = String(dev.getAddress().toString().c_str());
+      int rssi = dev.getRSSI();
+      name.replace("\"", "'");
+      name.replace("\\", "");
+      if (name.isEmpty() && rssi < -75) continue; // Keep named devices + very close unnamed beacons
+      if (!first) json += ",";
+      first = false;
+      json += "{\"name\":\"" + name + "\",\"mac\":\"" + mac + "\",\"rssi\":" + String(rssi) + "}";
+      emitted++;
+    }
+    json += "]}";
+    pScan->clearResults();
+    esp_task_wdt_reset();
+    server.send(200, "application/json; charset=utf-8", json);
   });
 
   // Device status / telemetry JSON API
@@ -472,7 +779,11 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
     json += "\"battery_pct\":" + String(pct) + ",";
     json += "\"refreshes\":" + String(totalRefreshCount) + ",";
     json += "\"fast_since_full\":" + String(fastRefreshCount) + ",";
-    json += "\"last_diff_pct\":" + String(lastDiffPct);
+    json += "\"last_diff_pct\":" + String(lastDiffPct) + ",";
+    json += "\"album_count\":" + String(albumCount()) + ",";
+    json += "\"album_pinned\":" + String(offlineAlbumPinned ? "true" : "false") + ",";
+    json += "\"ble_enabled\":" + String(cfg.bleEnabled ? "true" : "false") + ",";
+    json += "\"ble_away\":" + String(bleIsAway ? "true" : "false");
     json += "}";
     server.send(200, "application/json", json);
   });
@@ -811,6 +1122,7 @@ void setup() {
   pinMode(PIN_USER_BTN, INPUT_PULLUP);
   pinMode(PIN_PRG_BTN, INPUT_PULLUP);
   loadConfig();
+  albumInit();
 
   // Detect which button woke us from deep sleep
   const char* wakeBtn = "";
@@ -839,11 +1151,18 @@ void setup() {
 
   if (!connectHomeWiFi()) {
     failCount++;
+    // If woken by P button outside Wi-Fi and Offline Album has photos -> flip next offline photo!
+    if (strcmp(wakeBtn, "p") == 0 && albumCount() > 0) {
+      albumShowNext();
+      if (!cfg.stayAwake) {
+        goDeepSleep(0);
+      }
+    }
     if (!cfg.stayAwake) {
       // Battery deep-sleep mode: keep existing e-ink image intact when outside home Wi-Fi
       goDeepSleep(cfg.sleepSec > 0 ? cfg.sleepSec : 300);
     }
-    Serial.println("[E290] Initial Wi-Fi failed; staying online in Always-On loop to auto-reconnect.");
+    Serial.println("[E290] Initial Wi-Fi failed; staying online in Always-On loop (press P for offline album).");
     lastPollOk = false;
   } else {
     esp_task_wdt_reset();
@@ -898,6 +1217,8 @@ void loop() {
       runSetupPortal();
     } else if (millis() - t0 >= 40) {
       Serial.println("[E290] Button C pressed -> switching mode");
+      offlineAlbumPinned = false;
+      bleIsAway = false;
       if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
         uint32_t s = cfg.sleepSec, fs = 0;
         lastPollOk = pollServerAndRender(s, fs, "c");
@@ -912,8 +1233,14 @@ void loop() {
       esp_task_wdt_reset();
       delay(20);
     }
-    if (millis() - t0 >= 40) {
+    uint32_t held = millis() - t0;
+    if ((held >= 900 || WiFi.status() != WL_CONNECTED) && albumCount() > 0) {
+      // Long-press P (>0.9s) OR any P press while offline -> flip local Flash Offline Album!
+      Serial.println("[E290] Button P -> flipping Offline Flash Album");
+      albumShowNext();
+    } else if (held >= 40) {
       Serial.println("[E290] Button P pressed -> refreshing");
+      offlineAlbumPinned = false;
       if (WiFi.status() == WL_CONNECTED || connectHomeWiFi()) {
         uint32_t s = cfg.sleepSec, fs = 0;
         lastPollOk = pollServerAndRender(s, fs, "p");
@@ -922,10 +1249,42 @@ void loop() {
     }
   }
 
-  // Periodic sync: dynamic interval (e.g. 30s Pomodoro) or configured interval, 30s retry if Mac slept
+  // On-device BLE Presence Radar: every 45s when enabled
+  if (cfg.bleEnabled && !cfg.bleTarget.isEmpty() && millis() - lastBleScanMs >= 45000UL) {
+    lastBleScanMs = millis();
+    int bestRssi = -127;
+    bool present = scanBleForTarget(2, bestRssi);
+    Serial.printf("[E290] BLE Presence: target=%s present=%d bestRssi=%d misses=%u\n",
+                  cfg.bleTarget.c_str(), present ? 1 : 0, bestRssi, bleMissCount);
+    if (present) {
+      bleMissCount = 0;
+      if (bleIsAway) {
+        bleIsAway = false;
+        offlineAlbumPinned = false;
+        Serial.println("[E290] BLE target returned -> restoring live screen!");
+        if (WiFi.status() == WL_CONNECTED) {
+          uint32_t s = cfg.sleepSec, fs = 0;
+          lastPollOk = pollServerAndRender(s, fs, "");
+          lastPollMs = millis();
+        }
+      }
+    } else {
+      if (bleMissCount < 10) bleMissCount++;
+      if (!bleIsAway && bleMissCount >= 2) {
+        bleIsAway = true;
+        Serial.println("[E290] BLE target away -> switching to Away badge!");
+        if (!albumShow(cfg.bleAwaySlot, true)) {
+          showStatusScreen("AWAY / BACK SOON", "Temporarily away from desk", "Save Slot #0 for custom card", "BLE Auto-Away Active");
+          offlineAlbumPinned = true;
+        }
+      }
+    }
+  }
+
+  // Periodic sync: skipped while Offline Album or BLE Away badge is pinned
   uint32_t baseSec = (dynamicPollSec > 0) ? dynamicPollSec : (cfg.sleepSec > 0 ? cfg.sleepSec : 300);
   uint32_t intervalMs = lastPollOk ? (baseSec * 1000UL) : 30000UL;
-  if (WiFi.status() == WL_CONNECTED && millis() - lastPollMs >= intervalMs) {
+  if (!offlineAlbumPinned && WiFi.status() == WL_CONNECTED && millis() - lastPollMs >= intervalMs) {
     uint32_t s = cfg.sleepSec, fs = 0;
     lastPollOk = pollServerAndRender(s, fs, "");
     lastPollMs = millis();

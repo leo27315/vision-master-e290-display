@@ -555,6 +555,46 @@ HTML_UI = """<!doctype html>
         <button class="warn" style="margin:0" onclick="pushOta()">无线 OTA</button>
       </div>
     </div>
+
+    <!-- 5. On-Device LittleFS Offline Photo Album -->
+    <div class="card">
+      <h2>💾 机身离线相册（最多存 16 张 · 断网按 P 翻页）</h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+        把当前预览画面（挪车牌、二维码、照片、离开铭牌）直接写进 E290 机身 Flash；外出无网按 <code>P</code>（或随时长按 <code>P</code>）本地秒翻！
+      </div>
+      <div class="row">
+        <input id="album_title" placeholder="相册标题（如：离开铭牌 / 挪车牌）" style="flex:1" />
+        <input id="album_slot" type="number" min="0" max="15" placeholder="自动槽位" style="width:92px" title="留空自动分配；0号槽默认作BLE离开铭牌" />
+        <button class="ok" style="margin:0" onclick="saveToAlbum()">存当前屏进机身</button>
+      </div>
+      <div class="todo-list" id="album_list" style="margin-top:10px"></div>
+    </div>
+
+    <!-- 6. On-Device BLE Presence Auto-Away Radar -->
+    <div class="card">
+      <h2>📡 BLE 蓝牙接近感应（离开自动切铭牌）</h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+        E290 每 45 秒本地低功耗扫描目标蓝牙（推荐手表/手环/RAK4631/固定MAC设备），离开 ~90 秒自动切到指定离线槽位（如 0 号离开铭牌），回来自动恢复！
+      </div>
+      <div class="row">
+        <button class="sec" style="margin:0" onclick="scanBle()">🔍 扫描附近蓝牙</button>
+        <select id="ble_found" style="flex:1" onchange="if(this.value)ble_target.value=this.value">
+          <option value="">点击扫描后在此快速选择设备…</option>
+        </select>
+      </div>
+      <label>目标蓝牙名称关键词 或 MAC 地址（如 Apple Watch / R1 / aa:bb:...）</label>
+      <input id="ble_target" placeholder="例如：R1 或手表/手环名或 MAC" />
+      <div class="row" style="margin-top:8px">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--fg)">
+          <input type="checkbox" id="ble_on" style="width:16px;height:16px;margin:0" /> 开启自动切换
+        </label>
+        <span style="font-size:12px;color:var(--muted)">信号阈值</span>
+        <input id="ble_rssi" type="number" value="-82" style="width:74px" />
+        <span style="font-size:12px;color:var(--muted)">离开槽位#</span>
+        <input id="ble_slot" type="number" min="0" max="15" value="0" style="width:62px" />
+        <button style="margin:0" onclick="saveBle()">保存</button>
+      </div>
+    </div>
   </div>
 </div>
 <div class="toast" id="toast">已更新</div>
@@ -754,8 +794,85 @@ async function pushOta(){
   else { alert('OTA 失败: ' + (j.error || r.status)); }
 }
 
+async function refreshAlbumAndBle(){
+  try {
+    const r = await fetch('/api/album');
+    const a = await r.json();
+    const box = document.getElementById('album_list');
+    box.innerHTML = '';
+    if(!a.slots || !a.slots.length){
+      box.innerHTML = '<div style="font-size:12px;color:var(--muted);padding:6px">机身相册为空（支持最多 16 张；建议把“离开铭牌”存在 #0 号槽）</div>';
+    } else {
+      a.slots.forEach(s=>{
+        const row = document.createElement('div');
+        row.className = 'todo-row';
+        const activeTag = (a.active === s.idx && a.pinned) ? ' <b>[显示中]</b>' : '';
+        row.innerHTML = `<span><b>#${s.idx}</b> ${s.title.replace(/</g,'&lt;')}${activeTag}</span>` +
+                        `<button class="sec" style="margin:0 0 0 auto;padding:3px 9px;font-size:12px" onclick="showAlbum(${s.idx})">上屏</button>` +
+                        `<button class="del" onclick="delAlbum(${s.idx})">✕</button>`;
+        box.appendChild(row);
+      });
+    }
+  } catch(e){}
+  try {
+    const r = await fetch('/api/ble/config');
+    const b = await r.json();
+    if(typeof b.enabled === 'boolean'){
+      document.getElementById('ble_on').checked = b.enabled;
+      if(!document.getElementById('ble_target').matches(':focus')) document.getElementById('ble_target').value = b.target || '';
+      if(!document.getElementById('ble_rssi').matches(':focus')) document.getElementById('ble_rssi').value = b.rssi ?? -82;
+      if(!document.getElementById('ble_slot').matches(':focus')) document.getElementById('ble_slot').value = b.away_slot ?? 0;
+    }
+  } catch(e){}
+}
+
+async function saveToAlbum(){
+  const title = document.getElementById('album_title').value.trim() || '离线图';
+  const slotVal = document.getElementById('album_slot').value.trim();
+  const payload = {title};
+  if(slotVal !== '') payload.idx = parseInt(slotVal, 10);
+  const r = await fetch('/api/album/save', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const j = await r.json();
+  if(r.ok && j.ok){ showToast(`已存入机身相册 #${j.idx}（共 ${j.count} 张）`); document.getElementById('album_title').value=''; refreshAlbumAndBle(); }
+  else { alert('保存失败: ' + (j.error || r.status)); }
+}
+async function showAlbum(idx){
+  const r = await fetch('/api/album/show', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({idx})});
+  if(r.ok){ showToast(`已切换到离线相册 #${idx}`); setTimeout(refreshAlbumAndBle, 400); }
+}
+async function delAlbum(idx){
+  const r = await fetch('/api/album/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({idx})});
+  if(r.ok){ showToast(`已删除槽位 #${idx}`); refreshAlbumAndBle(); }
+}
+async function scanBle(){
+  showToast('正在让 E290 扫描附近蓝牙（约 3 秒）…');
+  const r = await fetch('/api/ble/scan');
+  const j = await r.json();
+  const sel = document.getElementById('ble_found');
+  sel.innerHTML = '<option value="">选择扫描到的设备…</option>';
+  (j.devices || []).sort((a,b)=>b.rssi-a.rssi).forEach(d=>{
+    const opt = document.createElement('option');
+    opt.value = d.name || d.mac;
+    opt.textContent = `${d.name || '(未命名)'} · ${d.mac} (${d.rssi} dBm)`;
+    sel.appendChild(opt);
+  });
+  showToast(`扫描完成，发现 ${(j.devices||[]).length} 个设备`);
+}
+async function saveBle(){
+  const payload = {
+    enabled: document.getElementById('ble_on').checked,
+    target: document.getElementById('ble_target').value.trim(),
+    rssi: parseInt(document.getElementById('ble_rssi').value || '-82', 10),
+    away_slot: parseInt(document.getElementById('ble_slot').value || '0', 10),
+  };
+  const r = await fetch('/api/ble/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  if(r.ok){ showToast('BLE 接近感应配置已写入 E290'); refreshAll(); }
+  else { alert('写入失败，请确认 E290 在线且为 v2.2.0+'); }
+}
+
 refreshAll();
-setInterval(refreshAll, 10000);
+refreshAlbumAndBle();
+setInterval(()=>{ refreshAll(); refreshAlbumAndBle(); }, 12000);
 </script>
 </body>
 </html>
@@ -810,6 +927,20 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps(info).encode(), "application/json")
             except Exception:
                 self._send(200, json.dumps({"online": False, "ip": ip}).encode(), "application/json")
+            return
+
+        if path in ("/api/album", "/api/ble/config", "/api/ble/scan"):
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(200, json.dumps({"ok": False, "error": "E290 IP unknown", "slots": [], "devices": []}).encode(), "application/json")
+                return
+            timeout = 8.0 if path == "/api/ble/scan" else 2.5
+            try:
+                with urllib.request.urlopen(f"http://{ip}{path}", timeout=timeout) as resp:
+                    data = resp.read()
+                self._send(200, data, "application/json; charset=utf-8")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc), "slots": [], "devices": []}).encode(), "application/json")
             return
 
         if path == "/api/siri":
@@ -1034,6 +1165,75 @@ class E290Handler(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/album/save":
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                title = str(body.get("title") or STATE.get("title") or "Offline").strip()
+                with LOCK:
+                    frame = LATEST_BIN.read_bytes() if LATEST_BIN.exists() else render_current_state()[0]
+                qs_dict = {"title": title}
+                if "idx" in body and body["idx"] is not None:
+                    qs_dict["idx"] = str(int(body["idx"]))
+                qstr = urllib.parse.urlencode(qs_dict)
+                req = urllib.request.Request(
+                    f"http://{ip}/api/album/save?{qstr}",
+                    data=base64.b64encode(frame),
+                    method="POST",
+                    headers={"Content-Type": "text/plain"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path in ("/api/album/show", "/api/album/delete"):
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                qstr = urllib.parse.urlencode({"idx": str(int(body.get("idx", -1)))})
+                req = urllib.request.Request(f"http://{ip}{parsed.path}?{qstr}", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path == "/api/ble/config":
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                form = urllib.parse.urlencode({
+                    "enabled": "1" if body.get("enabled") else "0",
+                    "target": str(body.get("target") or ""),
+                    "rssi": str(int(body.get("rssi", -82))),
+                    "away_slot": str(int(body.get("away_slot", 0))),
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://{ip}/api/ble/config",
+                    data=form,
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
                     res = resp.read()
                 self._send(200, res, "application/json")
             except Exception as exc:
