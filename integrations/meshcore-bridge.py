@@ -140,12 +140,22 @@ async def run_bridge(args: argparse.Namespace) -> None:
     def handle_msg(event) -> None:
         try:
             payload = getattr(event, "payload", None) or {}
-            text = str(payload.get("text") or "").strip()
-            if not text:
+            raw_text = str(payload.get("text") or "").strip()
+            if not raw_text:
                 return
-            sender = str(payload.get("sender") or payload.get("pubkey_prefix") or "Peer")
-            snr = payload.get("SNR") or payload.get("snr")
+            sender = str(payload.get("sender") or payload.get("pubkey_prefix") or "").strip()
+            text = raw_text
+            # MeshCore channel messages format text as "SenderName: message body"
+            if not sender and ": " in raw_text:
+                cand_sender, cand_body = raw_text.split(": ", 1)
+                if 0 < len(cand_sender) <= 28:
+                    sender = cand_sender.strip()
+                    text = cand_body.strip()
+            if not sender:
+                sender = "Peer"
+            snr = payload.get("SNR") if payload.get("SNR") is not None else payload.get("snr")
             snr_str = f"{float(snr):+.1f} dB" if snr is not None else ""
+            print(f"[MeshCore Bridge] RX ({event.type}): [{args.channel}] {sender}: {text} ({snr_str})", flush=True)
             threading.Thread(
                 target=post_to_e290,
                 args=(args.server, sender, args.channel, text, snr_str),
@@ -159,13 +169,22 @@ async def run_bridge(args: argparse.Namespace) -> None:
         if ev is not None:
             mc.subscribe(ev, handle_msg)
 
+    rx_log_ev = getattr(EventType, "RX_LOG_DATA", None)
+    if rx_log_ev is not None:
+        mc.subscribe(rx_log_ev, lambda e: print(f"[MeshCore Bridge] RF RX_LOG: {getattr(e, 'payload', {})}", flush=True))
+
     await mc.start_auto_message_fetching()
     start_tx_server(loop, mc, args.tx_port, args.server, args.channel, args.channel_idx)
     print(f"[MeshCore Bridge] Listening -> {args.server}/api/meshtastic (Ctrl+C to stop)", flush=True)
 
     try:
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
+            # Periodic fallback poll in case firmware does not emit MESSAGES_WAITING over USB serial
+            try:
+                await mc.commands.get_msg()
+            except Exception:
+                pass
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
