@@ -7,17 +7,16 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <LittleFS.h>
-#include <BLEDevice.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
+#include <NimBLEDevice.h>
 #include <esp_idf_version.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
 #include <mbedtls/base64.h>
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
+#include "ble_pocket.h"
 
-#define FW_VERSION "2.2.1"
+#define FW_VERSION "3.0.0"
 
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
 static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
@@ -77,6 +76,7 @@ struct Config {
   String bleTarget;
   int bleRssi;
   int bleAwaySlot;
+  bool pocketMode;
 } cfg;
 
 String activeServerUrl;
@@ -97,10 +97,18 @@ void loadConfig() {
   cfg.bleTarget   = prefs.getString("ble_tgt", "");
   cfg.bleRssi     = prefs.getInt("ble_rssi", -82);
   cfg.bleAwaySlot = prefs.getInt("ble_slot", 0);
+  cfg.pocketMode  = prefs.getBool("pocket", false);
   prefs.end();
   if (cfg.serverUrl.isEmpty()) cfg.serverUrl = DEFAULT_SERVER_URL;
   if (cfg.serverUrl2.isEmpty()) cfg.serverUrl2 = cfg.serverUrl;
   activeServerUrl = cfg.serverUrl;
+}
+
+void savePocketMode(bool enabled) {
+  cfg.pocketMode = enabled;
+  prefs.begin("e290cfg", false);
+  prefs.putBool("pocket", enabled);
+  prefs.end();
 }
 
 void saveBleConfig(bool enabled, const String& target, int rssi, int awaySlot) {
@@ -371,15 +379,15 @@ bool decodeFramePayload(const String& body, uint8_t* outBuf) {
 
 void ensureBleInit() {
   if (!bleInited) {
-    BLEDevice::init("");
+    NimBLEDevice::init("");
     bleInited = true;
-    Serial.println("[E290] BLE stack initialized for presence radar.");
+    Serial.println("[E290] NimBLE stack initialized for presence radar.");
   }
 }
 
-bool isAppleBleDevice(BLEAdvertisedDevice& dev) {
-  if (!dev.haveManufacturerData()) return false;
-  std::string md = dev.getManufacturerData();
+bool isAppleBleDevice(const NimBLEAdvertisedDevice* dev) {
+  if (!dev || !dev->haveManufacturerData()) return false;
+  std::string md = dev->getManufacturerData();
   return md.size() >= 2 && (uint8_t)md[0] == 0x4C && (uint8_t)md[1] == 0x00;
 }
 
@@ -393,19 +401,20 @@ bool scanBleForTarget(int durationSec, int& outBestRssi) {
   needle.toLowerCase();
   bool matchApple = (needle == "apple" || needle == "apple watch" || needle == "iphone");
 
-  BLEScan* pScan = BLEDevice::getScan();
+  NimBLEScan* pScan = NimBLEDevice::getScan();
   pScan->setActiveScan(true);
   pScan->setInterval(120);
   pScan->setWindow(80);
-  BLEScanResults found = pScan->start(durationSec, false);
+  NimBLEScanResults found = pScan->getResults((uint32_t)durationSec * 1000UL, false);
   bool matched = false;
   for (int i = 0; i < found.getCount(); i++) {
-    BLEAdvertisedDevice dev = found.getDevice(i);
-    String mac = String(dev.getAddress().toString().c_str());
-    String name = String(dev.getName().c_str());
+    const NimBLEAdvertisedDevice* dev = found.getDevice(i);
+    if (!dev) continue;
+    String mac = String(dev->getAddress().toString().c_str());
+    String name = String(dev->getName().c_str());
     mac.toLowerCase();
     name.toLowerCase();
-    int rssi = dev.getRSSI();
+    int rssi = dev->getRSSI();
     bool hit = (mac == needle) ||
                (!name.isEmpty() && name.indexOf(needle) >= 0) ||
                (matchApple && isAppleBleDevice(dev));
@@ -747,21 +756,22 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
   server.on("/api/ble/scan", HTTP_GET, []() {
     ensureBleInit();
     esp_task_wdt_reset();
-    BLEScan* pScan = BLEDevice::getScan();
+    NimBLEScan* pScan = NimBLEDevice::getScan();
     pScan->setActiveScan(true);
     pScan->setInterval(120);
     pScan->setWindow(80);
-    BLEScanResults found = pScan->start(3, false);
+    NimBLEScanResults found = pScan->getResults(3000, false);
 
     String json = "{\"devices\":[";
     bool first = true;
     int total = found.getCount();
     int emitted = 0;
     for (int i = 0; i < total && emitted < 24; i++) {
-      BLEAdvertisedDevice dev = found.getDevice(i);
-      String name = String(dev.getName().c_str());
-      String mac = String(dev.getAddress().toString().c_str());
-      int rssi = dev.getRSSI();
+      const NimBLEAdvertisedDevice* dev = found.getDevice(i);
+      if (!dev) continue;
+      String name = String(dev->getName().c_str());
+      String mac = String(dev->getAddress().toString().c_str());
+      int rssi = dev->getRSSI();
       name.replace("\"", "'");
       name.replace("\\", "");
       if (name.isEmpty() && isAppleBleDevice(dev)) {
@@ -777,6 +787,15 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
     pScan->clearResults();
     esp_task_wdt_reset();
     server.send(200, "application/json; charset=utf-8", json);
+  });
+
+  // Switch between Desk Wi-Fi Mode and Pocket BLE Companion Mode (reboots cleanly into target mode)
+  server.on("/api/mode", HTTP_POST, []() {
+    bool pocket = server.hasArg("pocket") && (server.arg("pocket") == "1" || server.arg("pocket") == "true");
+    savePocketMode(pocket);
+    server.send(200, "application/json", pocket ? "{\"ok\":true,\"mode\":\"pocket_ble\"}" : "{\"ok\":true,\"mode\":\"desk_wifi\"}");
+    delay(250);
+    ESP.restart();
   });
 
   // Device status / telemetry JSON API
@@ -1158,6 +1177,13 @@ void setup() {
     }
   }
 
+  // Pocket BLE Companion Mode (explicitly saved, Wi-Fi stays OFF for ~2x battery life!)
+  if (cfg.pocketMode) {
+    Serial.println("[E290] Booting directly into Pocket BLE Companion Mode (ANCS + GATT)...");
+    WiFi.mode(WIFI_OFF);
+    PocketBle::runPocketModeLoop(PIN_USER_BTN, PIN_PRG_BTN);
+  }
+
   // First boot (no Wi-Fi saved yet) -> Setup AP
   if (cfg.ssid.isEmpty()) {
     runSetupPortal();
@@ -1176,8 +1202,11 @@ void setup() {
       // Battery deep-sleep mode: keep existing e-ink image intact when outside home Wi-Fi
       goDeepSleep(cfg.sleepSec > 0 ? cfg.sleepSec : 300);
     }
-    Serial.println("[E290] Initial Wi-Fi failed; staying online in Always-On loop (press P for offline album).");
-    lastPollOk = false;
+    // Away from Home/Office Wi-Fi -> automatically enter low-power Pocket BLE Companion Mode!
+    Serial.println("[E290] No saved Wi-Fi reachable -> auto-entering Pocket BLE Companion Mode!");
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    PocketBle::runPocketModeLoop(PIN_USER_BTN, PIN_PRG_BTN);
   } else {
     esp_task_wdt_reset();
     uint32_t nextSleep = cfg.sleepSec;

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>E290 Pocket — BLE 随身推屏工具</title>
+<style>
+  :root{--bg:#0b0f17;--card:#131a26;--line:#243044;--fg:#e6edf7;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:14px}
+  .wrap{max-width:520px;margin:0 auto}
+  h1{font-size:18px;margin:0 0 6px;display:flex;align-items:center;gap:8px}
+  .sub{font-size:12px;color:var(--muted);margin-bottom:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+  h2{font-size:14px;margin:0 0 10px;color:#cbd5e1}
+  input,textarea,select{width:100%;background:#0a0f18;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:9px 10px;font:inherit;outline:none}
+  textarea{min-height:92px;resize:vertical}
+  .row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  button{background:var(--accent);color:#06131f;border:none;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer;font-size:13px}
+  button.ok{background:var(--ok);color:#041a0c}
+  button.sec{background:#1e293b;color:var(--fg)}
+  button.warn{background:var(--warn);color:#1f1202}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  canvas{width:100%;max-width:296px;aspect-ratio:296/128;image-rendering:pixelated;border:1px solid var(--line);border-radius:8px;background:#fff;display:block;margin:8px auto 0}
+  .status{font-size:12px;padding:8px 10px;border-radius:10px;background:#0a0f18;border:1px solid var(--line);margin-bottom:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📱 E290 Pocket 蓝牙直推</h1>
+  <div class="sub">无需 Wi-Fi 与电脑 · iPhone 请用免费浏览器 <b>Bluefy</b> 打开，安卓直接用 <b>Chrome</b>。平时收 AI/手机通知直接走 iOS 系统蓝牙 ANCS 即可，无需打开本页。</div>
+
+  <div class="card">
+    <div id="st" class="status">⚪ 未连接（请确保 E290 处于「随身蓝牙模式」）</div>
+    <div class="row" style="margin-top:0">
+      <button id="btnConn" class="ok" style="flex:1" onclick="connectBle()">🔵 连接 E290-Pocket</button>
+      <button class="sec" onclick="sendCmd('filter','all')">全部通知</button>
+      <button class="sec" onclick="sendCmd('filter','ai')">仅 AI/微信</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>💬 蓝牙直推长文 / AI 回复（无 200 字截断，自动多页）</h2>
+    <input id="t_title" placeholder="标题（如：AI 回复 / 会议要点）" value="AI 随身助手" />
+    <textarea id="t_body" placeholder="粘贴任意长度的中文/英文 AI 回复，E290 会自动分页，按 P 键翻页阅读…" style="margin-top:8px"></textarea>
+    <div class="row">
+      <button id="btnText" style="flex:1" disabled onclick="pushText()">推送文字到 E290</button>
+      <button class="sec" id="btnClr" disabled onclick="sendCmd('clear','')">清屏</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>🖼 蓝牙直推图片 / 二维码 / 登机牌（0.5 秒传帧）</h2>
+    <input id="f_img" type="file" accept="image/*" onchange="loadImg(this.files[0])" />
+    <canvas id="cv" width="296" height="128"></canvas>
+    <div class="row">
+      <select id="slot" style="flex:1">
+        <option value="255">仅临时上屏（不覆盖相册）</option>
+        <option value="0">上屏并存入离线相册 #0</option>
+        <option value="1">上屏并存入离线相册 #1</option>
+        <option value="2">上屏并存入离线相册 #2</option>
+        <option value="3">上屏并存入离线相册 #3</option>
+        <option value="4">上屏并存入离线相册 #4</option>
+      </select>
+      <button id="btnImg" class="ok" disabled onclick="pushFrame()">蓝牙刷图</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-top:0">
+      <button id="btnWifi" class="warn" style="flex:1" disabled onclick="sendCmd('wifi','')">切回桌面 Wi-Fi 模式</button>
+    </div>
+  </div>
+</div>
+<script>
+const SVC_UUID   = 'e2900001-b5a3-f393-e0a9-e50e24dcca9e';
+const TEXT_UUID  = 'e2900002-b5a3-f393-e0a9-e50e24dcca9e';
+const FRAME_UUID = 'e2900003-b5a3-f393-e0a9-e50e24dcca9e';
+
+let dev = null, textChar = null, frameChar = null;
+let packedFrame = null;
+
+function setStatus(html){ document.getElementById('st').innerHTML = html; }
+function setReady(on){
+  ['btnText','btnClr','btnImg','btnWifi'].forEach(id => document.getElementById(id).disabled = !on);
+}
+
+async function connectBle(){
+  if(!navigator.bluetooth){
+    alert('当前浏览器不支持 Web Bluetooth！\niPhone 请在 App Store 安装免费的「Bluefy」浏览器打开本页；安卓请用 Chrome。');
+    return;
+  }
+  try {
+    setStatus('⏳ 正在扫描 E290-Pocket…');
+    dev = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'E290' }, { services: [SVC_UUID] }],
+      optionalServices: [SVC_UUID]
+    });
+    dev.addEventListener('gattserverdisconnected', () => {
+      setReady(false);
+      setStatus('⚪ 蓝牙已断开，点击重新连接');
+    });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SVC_UUID);
+    textChar = await svc.getCharacteristic(TEXT_UUID);
+    frameChar = await svc.getCharacteristic(FRAME_UUID);
+    setReady(true);
+    setStatus('🟢 已连接 <b>' + (dev.name || 'E290-Pocket') + '</b>');
+  } catch(e){
+    setStatus('❌ 连接失败：' + e.message);
+  }
+}
+
+async function pushText(){
+  if(!textChar) return;
+  const payload = JSON.stringify({
+    app: '蓝牙直推',
+    title: document.getElementById('t_title').value.trim(),
+    body: document.getElementById('t_body').value.trim()
+  });
+  const bytes = new TextEncoder().encode(payload);
+  await textChar.writeValueWithoutResponse(bytes);
+  setStatus('🟢 已推送文字 (' + bytes.length + ' B)！长文可按机身 P 键翻页');
+}
+
+async function sendCmd(cmd, mode){
+  if(!textChar) return alert('请先连接蓝牙');
+  const bytes = new TextEncoder().encode(JSON.stringify({ cmd, mode }));
+  await textChar.writeValueWithoutResponse(bytes);
+  setStatus('🟢 指令已发送：' + cmd + (mode ? ' (' + mode + ')' : ''));
+}
+
+function loadImg(file){
+  if(!file) return;
+  const img = new Image();
+  img.onload = () => {
+    const cv = document.getElementById('cv');
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, 296, 128);
+    const scale = Math.min(296 / img.width, 128 / img.height);
+    const dw = Math.round(img.width * scale), dh = Math.round(img.height * scale);
+    ctx.drawImage(img, Math.floor((296 - dw)/2), Math.floor((128 - dh)/2), dw, dh);
+    const id = ctx.getImageData(0, 0, 296, 128);
+    const g = new Float32Array(296 * 128);
+    for(let i=0;i<296*128;i++){
+      g[i] = 0.299*id.data[i*4] + 0.587*id.data[i*4+1] + 0.114*id.data[i*4+2];
+    }
+    // Floyd-Steinberg dithering + pack 180-deg rotated 4736-byte E290 frame
+    const bits = new Uint8Array(296 * 128);
+    for(let y=0;y<128;y++){
+      for(let x=0;x<296;x++){
+        const i = y*296+x;
+        const old = g[i];
+        const nv = old < 128 ? 0 : 255;
+        bits[i] = nv === 0 ? 1 : 0; // 1 = black ink
+        const err = old - nv;
+        if(x+1<296) g[i+1] += err*7/16;
+        if(y+1<128){
+          if(x>0) g[i+295] += err*3/16;
+          g[i+296] += err*5/16;
+          if(x+1<296) g[i+297] += err*1/16;
+        }
+        id.data[i*4]=id.data[i*4+1]=id.data[i*4+2]=nv; id.data[i*4+3]=255;
+      }
+    }
+    ctx.putImageData(id, 0, 0);
+    packedFrame = new Uint8Array(4736);
+    for(let y=0;y<128;y++){
+      for(let x=0;x<296;x++){
+        if(bits[y*296+x]){
+          const rx = 295 - x, ry = 127 - y;
+          packedFrame[ry * 37 + (rx >> 3)] |= (0x80 >> (rx & 7));
+        }
+      }
+    }
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+async function pushFrame(){
+  if(!frameChar || !packedFrame) return alert('请先选择一张图片');
+  const CHUNK = 180;
+  setStatus('⏳ 蓝牙传图中…');
+  for(let off=0; off<4736; off+=CHUNK){
+    const len = Math.min(CHUNK, 4736 - off);
+    const pkt = new Uint8Array(2 + len);
+    pkt[0] = off & 0xFF;
+    pkt[1] = (off >> 8) & 0xFF;
+    pkt.set(packedFrame.subarray(off, off + len), 2);
+    await frameChar.writeValueWithoutResponse(pkt);
+    await new Promise(r => setTimeout(r, 15));
+  }
+  const slot = parseInt(document.getElementById('slot').value, 10);
+  const commit = new Uint8Array([0xFF, 0xFF, slot]);
+  await frameChar.writeValueWithoutResponse(commit);
+  setStatus('🟢 图片已通过蓝牙刷上 E290！');
+}
+</script>
+</body>
+</html>

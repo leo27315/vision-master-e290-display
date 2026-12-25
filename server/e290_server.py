@@ -575,6 +575,9 @@ HTML_UI = """<!doctype html>
         <input id="ota_file" type="file" accept=".bin" style="flex:1" />
         <button class="warn" style="margin:0" onclick="pushOta()">无线 OTA</button>
       </div>
+      <div class="row" style="margin-top:10px">
+        <button class="ok" style="flex:1;margin:0" onclick="enterPocketBle()">📱 一键切入随身蓝牙模式 (iPhone ANCS 副屏)</button>
+      </div>
     </div>
 
     <!-- 5. On-Device LittleFS Offline Photo Album -->
@@ -858,6 +861,14 @@ async function pushOta(){
   const j = await r.json();
   if(r.ok && j.ok){ showToast('OTA 成功！E290 正在自动重启…'); setTimeout(refreshAll, 6000); }
   else { alert('OTA 失败: ' + (j.error || r.status)); }
+}
+
+async function enterPocketBle(){
+  if(!confirm('切换后 E290 将关闭 Wi-Fi 并重启进入低功耗「随身蓝牙模式」，请在 iPhone 蓝牙里配对「E290-Pocket」并打开「共享系统通知」。\\n（随时长按机身 C 键 >1.8 秒可切回桌面 Wi-Fi 模式）')) return;
+  const r = await fetch('/api/device_pocket', {method:'POST'});
+  const j = await r.json();
+  if(r.ok && j.ok){ showToast('E290 已重启进入随身蓝牙模式！去 iPhone 蓝牙配对吧'); }
+  else { alert('切换失败: ' + (j.error || r.status)); }
 }
 
 async function refreshAlbumAndBle(){
@@ -1301,6 +1312,20 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(exc.code, json.dumps({"ok": False, "error": msg}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             except Exception as exc:
                 self._send(502, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return
+
+        if parsed.path == "/api/device_pocket":
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            try:
+                req = urllib.request.Request(f"http://{ip}/api/mode?pocket=1", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
             return
 
         if parsed.path == "/api/album/save":

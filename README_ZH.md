@@ -6,13 +6,19 @@
 
 [English](README.md) | [简体中文](README_ZH.md)
 
-将 **Heltec Vision Master E290**（ESP32-S3 + 2.9 寸 296×128 墨水屏）变成开源、零云端依赖的 **AI 编程助手实时副屏**、**GitHub Star 实时计数器**、**无闪局刷番茄钟**、**Meshtastic 桌面伴侣** 与 **0 耗电离线铭牌**，支持 **Chrome 浏览器 20 秒一键刷机** 与 **Wi-Fi 无线 OTA 升级**。
+将 **Heltec Vision Master E290**（ESP32-S3 + 2.9 寸 296×128 墨水屏）变成开源、零云端依赖的 **「桌面 Wi-Fi ⇄ 随身手机蓝牙」双模 AI 副屏**——出门脱离电脑自动切入 **iPhone 蓝牙 ANCS 随身 AI 伴侣屏**（机身内置 3,865 字中文点阵字库 + 长文翻页），放桌面秒变 **AI 编程助手副屏 / GitHub Star 实时计数器 / 无闪番茄钟 / LoRa 聊天流 / 16 张离线相册**，支持 **浏览器 20 秒一键刷机** 与 **Wi-Fi 无线 OTA 升级**。
 
-| GitHub Star 实时计数 | 无闪局刷番茄钟 | AI Agent 通知 Hook | Meshtastic 桌面桥接 |
+| 随身 iPhone 蓝牙 AI 副屏 | GitHub Star 实时计数 | 无闪局刷番茄钟 | LoRa 多消息聊天流 |
 | :---: | :---: | :---: | :---: |
-| ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![AI Hook](docs/images/card-ai-hook.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
+| ![Pocket BLE](docs/images/card-pocket-ble.png) | ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
-## v2.3 核心特性
+## v3.0 核心特性
+
+- **随身手机蓝牙 AI 副屏模式（`v3.0` · 脱离电脑 & Wi-Fi · 原生支持 iPhone ANCS + BLE GATT）**：
+  - **桌面 Wi-Fi ⇄ 随身蓝牙自动双模**：出门连不上 Wi-Fi 自动关闭 Wi-Fi 切入低功耗 **NimBLE 2.x 蓝牙模式**（也可在 Web Studio 一键切换，长按 `C` 键 >1.8s 随时切回桌面 Wi-Fi）；
+  - **苹果原生 ANCS 通知直连**：在 iPhone **设置 → 蓝牙** 配对 `E290-Pocket` 并打开「共享系统通知」即可，**免装任何 iOS App**！配合 Siri / 快捷指令问 **Gemini / Grok / ChatGPT** 或复制任意 AI 回复，**锁屏揣兜里 0.5 秒自动上屏**；
+  - **机身内置 16×16 中文点阵字库（3,865+ 常用汉字 + ASCII，仅占 129 KB Flash）**：脱离电脑本地直接渲染清晰中文，长回复自动分页——**短按 `P` 翻页**、**双按 `P` 切换「全部通知 ⇄ 仅 AI/快捷/微信/短信」过滤**、**短按 `C` 翻看最近 5 条记录**、**长按 `P` 翻离线相册**；
+  - **手机蓝牙直推网页（[打开 Pocket 推屏页](https://leo27315.github.io/vision-master-e290-display/pocket.html)）**：iPhone（Bluefy 浏览器）或安卓 Chrome 脱离 Wi-Fi 直接蓝牙 0.5 秒推超长文本、照片、二维码，并支持一键存入 16 张机身离线相册！
 
 - **双协议 USB 热插拔自动桥接 & 多条聊天流上屏（`v2.3`）**：常驻运行 `integrations/lora-auto-bridge.py` —— 插入 **Meshtastic**（RAK4631 / GAT562 等）或 **MeshCore / WhisperOS**（Heltec V3 / T-114 等）USB 节点 **3 秒自动识别连接**，拔掉安静待机不报错，礼让 Chrome WebSerial 与独立触屏设备；E290 屏幕升级为**最近 3 条多消息对话流**（底部高亮最新消息），Web Studio 实时显示绿灯连接状态，支持自由选择**来消息长驻留**或 **30秒~5分钟自动切回原页面**！
 - **机身 16 张本地离线相册（`LittleFS`）**：把挪车牌、二维码、露营应急卡、照片、离开铭牌直接存进 E290 机身 1.5MB Flash，**断网外出按 `P` 键（或在任何时候长按 `P` > 0.9s）零网络秒翻本地相册**！

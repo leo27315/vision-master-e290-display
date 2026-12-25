@@ -7,17 +7,23 @@
 
 [English](README.md) | [简体中文](README_ZH.md)
 
-Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an open-source, **sub-second wireless AI coding monitor**, live **GitHub Star Counter**, flicker-free **Pomodoro focus timer**, **Meshtastic desktop companion**, and **zero-power offline badge** — no vendor cloud, no subscription, and **1-Click Browser Flashing** in 20 seconds.
+Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an open-source, **Dual-Mode Desk + Pocket Phone AI Companion** — a **standalone iPhone BLE ANCS + Chinese-font AI companion screen** when you're on the go (zero Mac, zero Wi-Fi!), AND a **sub-second wireless AI coding monitor**, **GitHub Star Counter**, **Pomodoro timer**, **Meshtastic/MeshCore chat stream**, and **16-slot offline badge** at your desk — with **1-Click Browser Flashing** in 20 seconds.
 
-| GitHub Live Stars | Flicker-Free Pomodoro | AI Coding Hook | Meshtastic Bridge |
+| Pocket BLE AI (iPhone ANCS) | GitHub Live Stars | Flicker-Free Pomodoro | LoRa Multi-Msg Chat |
 | :---: | :---: | :---: | :---: |
-| ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![AI Hook](docs/images/card-ai-hook.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
+| ![Pocket BLE](docs/images/card-pocket-ble.png) | ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
 ---
 
-## Why This Project? (`v2.3`)
+## Why This Project? (`v3.0`)
 
-Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life:
+Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life — **both on your desk AND in your pocket**:
+
+- **Pocket Phone AI Companion Mode (`v3.0`, iPhone BLE ANCS + On-Device Chinese Font + BLE GATT)**:
+  - **Zero-Computer Portable Mode**: Automatically turns Wi-Fi OFF when away from home/office (or switch in 1 click from Web Studio) and runs low-power **NimBLE 2.x**!
+  - **Native Apple ANCS (`E290-Pocket`)**: Pair once in iPhone **Settings → Bluetooth** (enable *Share System Notifications*). Trigger an iPhone Shortcut (via Siri / Action Button / Back Tap) to ask **Gemini / Grok / ChatGPT** or copy any reply — the answer pops onto your pocket E290 in **0.5s**, even with your phone locked!
+  - **Built-in 16×16 CJK + ASCII Bitmap Font (3,865+ chars in Flash)**: Renders crisp Chinese & English natively on-device with zero companion server, auto-paginates long replies (**short-press `P`** to flip pages, **short-press `C`** to browse last 5 messages, **double-press `P`** to toggle *All* vs *AI/Social* filter, **hold `C` >1.8s** to return to Desk Wi-Fi Mode).
+  - **Mobile Web BLE GATT Push ([Open Pocket Pusher](https://leo27315.github.io/vision-master-e290-display/pocket.html))**: Push unlimited-length text, photos, or QR codes directly over Bluetooth from Android Chrome or iOS Bluefy — and save straight into the 16-slot offline Flash Album!
 
 - **Hot-Plug Dual-Protocol LoRa Auto-Bridge & Multi-Message Chat Stream (`v2.3`)**: Run `integrations/lora-auto-bridge.py` as a resident background daemon — automatically detects & bridges both **Meshtastic** and **MeshCore / WhisperOS** USB nodes within 3 seconds on hot-plug (safely ignoring standalone-UI boards or busy WebSerial ports), renders the **latest 3 messages as a chronological E-Ink chat stream**, displays a live USB status light in Web Studio, and lets you choose between **Stay-Resident** or **Auto-Return** (`30s–5m`) pop-ups.
 - **On-Device 16-Slot Offline Flash Album (`LittleFS`, `v2.2`)**: Store up to **16 full 296×128 frames** (QR codes, photos, parking/camping cards, away badges) permanently in E290's built-in Flash. Flip through them **anywhere with zero Wi-Fi** by pressing `P` (or long-press `P` anytime!).
