@@ -12,13 +12,16 @@
 | :---: | :---: | :---: | :---: |
 | ![Pocket BLE](docs/images/card-pocket-ble.png) | ![GitHub Stars](docs/images/card-github.png) | ![Pomodoro](docs/images/card-pomodoro.png) | ![Meshtastic](docs/images/card-meshtastic.png) |
 
-## v3.0 核心特性
+## v3.1 核心特性
 
-- **随身手机蓝牙 AI 副屏模式（`v3.0` · 脱离电脑 & Wi-Fi · 原生支持 iPhone ANCS + BLE GATT）**：
-  - **桌面 Wi-Fi ⇄ 随身蓝牙自动双模**：出门连不上 Wi-Fi 自动关闭 Wi-Fi 切入低功耗 **NimBLE 2.x 蓝牙模式**（也可在 Web Studio 一键切换，长按 `C` 键 >1.8s 随时切回桌面 Wi-Fi）；
-  - **苹果原生 ANCS 通知直连**：在 iPhone **设置 → 蓝牙** 配对 `E290-Pocket` 并打开「共享系统通知」即可，**免装任何 iOS App**！配合 Siri / 快捷指令问 **Gemini / Grok / ChatGPT** 或复制任意 AI 回复，**锁屏揣兜里 0.5 秒自动上屏**；
-  - **机身内置 16×16 中文点阵字库（3,865+ 常用汉字 + ASCII，仅占 129 KB Flash）**：脱离电脑本地直接渲染清晰中文，长回复自动分页——**短按 `P` 翻页**、**双按 `P` 切换「全部通知 ⇄ 仅 AI/快捷/微信/短信」过滤**、**短按 `C` 翻看最近 5 条记录**、**长按 `P` 翻离线相册**；
-  - **手机蓝牙直推网页（[打开 Pocket 推屏页](https://leo27315.github.io/vision-master-e290-display/pocket.html)）**：iPhone（Bluefy 浏览器）或安卓 Chrome 脱离 Wi-Fi 直接蓝牙 0.5 秒推超长文本、照片、二维码，并支持一键存入 16 张机身离线相册！
+- **机身 SX1262 纯接收 MeshCore 离网直收（`v3.1` · 免电脑免 Wi-Fi · 不装天线也不烧功放）**：
+  - 唤醒 Vision Master E290 板载 **SX1262 LoRa 芯片**（独立 FSPI 总线，与墨水屏零冲突），**100% 被动接收（RX-Only，零发射）**，不拧天线也绝对安全，拧上 470/490MHz 天线可收数公里；
+  - 机身硬件 `mbedtls` 原生解密 **MeshCore `GRP_TXT`**（HMAC-SHA256 + AES-128-ECB），支持标准 `Public` 频道 + Web Studio 自定义频点/参数与 `#hashtag` / 16B Base64 私有频道，**桌搭与随身模式双支持**！
+- **随身手机蓝牙 AI 副屏模式（`v3.1` · 80MHz 续航翻倍 + 自动隐私遮罩 + 10 条历史）**：
+  - **超级省电调优**：切入随身模式自动彻底关闭 Wi-Fi 基带（`esp_wifi_stop()`）+ 降频 **80 MHz** + 拉长 BLE 空闲连接间隔 + `<3.42V` 低电深睡保护，随身待机续航提升 **2~3 倍**；
+  - **防偷看自动隐私遮罩 & 10 条记录**：默认闲置 **10 分钟**自动隐藏通知内容切为待机盾牌页（短按 `C` 恢复查看，Web Studio 可调）；历史记录扩至 **10 条**，支持接收时间差与多页进度条；
+  - **苹果原生 ANCS + 内置 3,865 字中文字库 + BLE GATT**：配对 `E290-Pocket` 打开「共享系统通知」即可通过快捷指令把 **Gemini / Grok / ChatGPT** 回复 0.5 秒推送上屏，也可使用 [Pocket 蓝牙直推网页](https://leo27315.github.io/vision-master-e290-display/pocket.html) 无网推图/二维码。
+- **离网 LoRa AI 问答助手（`v3.1` · `integrations/lora_ai_agent.py`）**：用 **T-Deck Pro / MeshCore / Meshtastic** 手台发送 `@ai <问题>`、`@wx [城市]`、`@cal`、`@todo`、`@ping`、`@e290 <消息>`，由 Mac 自动调用**本地离线 Ollama**（或可选云端 API）分包回传答案！
 
 - **双协议 USB 热插拔自动桥接 & 多条聊天流上屏（`v2.3`）**：常驻运行 `integrations/lora-auto-bridge.py` —— 插入 **Meshtastic**（RAK4631 / GAT562 等）或 **MeshCore / WhisperOS**（Heltec V3 / T-114 等）USB 节点 **3 秒自动识别连接**，拔掉安静待机不报错，礼让 Chrome WebSerial 与独立触屏设备；E290 屏幕升级为**最近 3 条多消息对话流**（底部高亮最新消息），Web Studio 实时显示绿灯连接状态，支持自由选择**来消息长驻留**或 **30秒~5分钟自动切回原页面**！
 - **机身 16 张本地离线相册（`LittleFS`）**：把挪车牌、二维码、露营应急卡、照片、离开铭牌直接存进 E290 机身 1.5MB Flash，**断网外出按 `P` 键（或在任何时候长按 `P` > 0.9s）零网络秒翻本地相册**！

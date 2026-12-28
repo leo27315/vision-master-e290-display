@@ -209,7 +209,7 @@ inline void fbDrawLineSlice(uint8_t* fb, int x, int y, const char* start, uint16
   }
 }
 
-// Render a crisp Pocket AI / Phone Notification page into frameBuf[4736]
+// Render a crisp Pocket AI / Phone Notification / Off-Grid MeshCore page into frameBuf[4736]
 inline int fbRenderPocketMessage(
   uint8_t* fb,
   const char* appName,
@@ -220,7 +220,8 @@ inline int fbRenderPocketMessage(
   int msgTotal,
   int batPct,
   bool connected,
-  bool filterAiOnly
+  bool filterAiOnly,
+  uint32_t ageSec = 0
 ) {
   fbClear(fb, false);
 
@@ -268,19 +269,57 @@ inline int fbRenderPocketMessage(
     fbDrawLineSlice(fb, 6, 26 + i * 20, wl.start[li], wl.len[li], false);
   }
 
-  // Footer rule & hint bar (y=108..127)
+  // Footer rule & optional page progress bar (y=107..109)
   fbHLine(fb, 4, 108, FB_W - 8, true);
+  if (totalPages > 1) {
+    int barW = (FB_W - 8) / totalPages;
+    int barX = 4 + page * barW;
+    fbFillRect(fb, barX, 106, max(12, barW), 3, true);
+  }
+
+  String ageStr;
+  if (ageSec < 60) ageStr = "刚刚";
+  else if (ageSec < 3600) ageStr = String(ageSec / 60) + "m前";
+  else ageStr = String(ageSec / 3600) + "h前";
+
   String foot;
   if (totalPages > 1) {
     foot = "P:翻页 ";
   } else {
-    foot = "长P:相册 ";
+    foot = ageStr + " ";
   }
-  foot += "C:记录(" + String(msgPos) + "/" + String(msgTotal) + ") ";
+  foot += "C:(" + String(msgPos) + "/" + String(msgTotal) + ") ";
   foot += filterAiOnly ? "[AI]" : "[全]";
   fbDrawText(fb, 6, 111, FB_W - 6, foot.c_str(), false);
 
   return totalPages;
+}
+
+inline void fbRenderPrivacyShield(
+  uint8_t* fb,
+  int batPct,
+  bool connected,
+  int histCount,
+  bool loraActive,
+  uint32_t loraMsgs
+) {
+  fbClear(fb, false);
+  fbFillRect(fb, 0, 0, FB_W, 22, true);
+  String hdr = connected ? "◆ 隐私保护 · 待机中" : "○ E290 隐私待机";
+  String bat = (batPct >= 0) ? (String(batPct) + "%") : "BLE";
+  int bw = fbMeasureText(bat.c_str());
+  fbDrawText(fb, 6, 3, FB_W - bw - 12, hdr.c_str(), true);
+  fbDrawText(fb, FB_W - bw - 6, 3, FB_W - 2, bat.c_str(), true);
+
+  fbDrawText(fb, 6, 32, FB_W - 6, "通知内容已自动隐藏防偷看", false);
+  String info = "已存记录: " + String(histCount) + " 条";
+  if (loraActive) {
+    info += "  LoRa监听中(" + String((unsigned long)loraMsgs) + ")";
+  }
+  fbDrawText(fb, 6, 56, FB_W - 6, info.c_str(), false);
+  fbDrawText(fb, 6, 80, FB_W - 6, "短按 C 恢复查看 · 长按 P 看相册", false);
+  fbHLine(fb, 4, 108, FB_W - 8, true);
+  fbDrawText(fb, 6, 111, FB_W - 6, "80MHz 省电待机 · 长按 C 切回桌搭", false);
 }
 
 inline void fbRenderPocketStandby(

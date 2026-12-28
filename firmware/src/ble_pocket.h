@@ -1,9 +1,12 @@
 #pragma once
 #include <Arduino.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
 #include "cjk_renderer.h"
+#include "meshcore_rx.h"
 
 // External hooks from main.cpp
 extern uint8_t frameBuf[];
@@ -15,6 +18,7 @@ extern bool albumShowNext();
 extern int albumSave(int idx, const uint8_t* data, const String& title);
 extern bool offlineAlbumPinned;
 extern void savePocketMode(bool enabled);
+extern void goDeepSleep(uint32_t seconds);
 
 // Apple ANCS UUIDs (standard spec)
 static const NimBLEUUID ANCS_SVC_UUID("7905F431-B5CE-4E99-A40F-4B1E122D00D0");
@@ -33,9 +37,10 @@ struct MsgItem {
   String app;
   String title;
   String body;
+  uint32_t rxMs = 0;
 };
 
-static constexpr int MAX_HISTORY = 5;
+static constexpr int MAX_HISTORY = 10;
 static MsgItem history[MAX_HISTORY];
 static int histCount = 0;
 static int viewIdx = 0;
@@ -43,6 +48,11 @@ static int viewPage = 0;
 static int viewTotalPages = 1;
 
 static bool filterAiOnly = false;
+static uint16_t privacyMin = 10;  // Auto privacy shield after N idle minutes (0 = disabled)
+static bool privacyActive = false;
+static uint32_t lastActivityMs = 0;
+static uint16_t activeConnHandle = 0xFFFF;
+static bool connParamsRelaxed = false;
 static bool requestSwitchWifi = false;
 static volatile bool needRedraw = false;
 static volatile bool forceFullRedraw = true;
@@ -85,6 +95,7 @@ inline void loadFilterPref() {
   Preferences p;
   p.begin("e290cfg", true);
   filterAiOnly = p.getBool("pkt_ai_flt", false);
+  privacyMin   = p.getUShort("pkt_priv_m", 10);
   p.end();
 }
 
@@ -95,6 +106,17 @@ inline void saveFilterPref(bool aiOnly) {
   p.putBool("pkt_ai_flt", filterAiOnly);
   p.end();
 }
+
+inline void savePrivacyMin(uint16_t mins) {
+  privacyMin = mins;
+  Preferences p;
+  p.begin("e290cfg", false);
+  p.putUShort("pkt_priv_m", privacyMin);
+  p.end();
+}
+
+inline uint16_t getPrivacyMin() { return privacyMin; }
+inline bool getFilterAiOnly() { return filterAiOnly; }
 
 inline String mapBundleId(const String& bid) {
   String b = bid;
@@ -142,9 +164,12 @@ inline void pushMessageMain(const String& app, const String& title, const String
   history[0].app = app;
   history[0].title = title;
   history[0].body = body;
+  history[0].rxMs = millis();
   if (histCount < MAX_HISTORY) histCount++;
   viewIdx = 0;
   viewPage = 0;
+  privacyActive = false;
+  lastActivityMs = millis();
   offlineAlbumPinned = false;
   needRedraw = true;
   forceFullRedraw = true;
@@ -290,6 +315,8 @@ class PocketServerCB : public NimBLEServerCallbacks {
                   connInfo.isBonded() ? 1 : 0);
     pClient = pServer->getClient(connInfo);
     pCP = nullptr;
+    activeConnHandle = connInfo.getConnHandle();
+    connParamsRelaxed = false;
     bleConnected = true;
     authReady = connInfo.isEncrypted();
     ancsReady = false;
@@ -324,6 +351,8 @@ class PocketServerCB : public NimBLEServerCallbacks {
     bleConnected = false;
     authReady = false;
     ancsReady = false;
+    activeConnHandle = 0xFFFF;
+    connParamsRelaxed = false;
     pClient = nullptr;
     pCP = nullptr;
     fetchingUid = false;
@@ -454,12 +483,16 @@ inline void startPocketBle() {
 inline void redrawPocketScreen() {
   int mv = readBatteryMv();
   int pct = mvToPercent(mv);
-  if (histCount == 0) {
+  if (privacyActive && histCount > 0) {
+    fbRenderPrivacyShield(frameBuf, pct, bleConnected, histCount, MeshCoreRx::isActive(), MeshCoreRx::getMsgPkts());
+    viewTotalPages = 1;
+  } else if (histCount == 0) {
     fbRenderPocketStandby(frameBuf, bleConnected, ancsReady, pct, filterAiOnly, ancsReady ? 2 : 1, ancsLastRc, ancsNsRxCount, ancsDsRxCount);
     viewTotalPages = 1;
   } else {
     if (viewIdx >= histCount) viewIdx = 0;
     MsgItem& m = history[viewIdx];
+    uint32_t ageSec = (millis() >= m.rxMs) ? ((millis() - m.rxMs) / 1000UL) : 0;
     viewTotalPages = fbRenderPocketMessage(
       frameBuf,
       m.app.c_str(),
@@ -470,7 +503,8 @@ inline void redrawPocketScreen() {
       histCount,
       pct,
       bleConnected,
-      filterAiOnly
+      filterAiOnly,
+      ageSec
     );
   }
   renderFrameBuffer(forceFullRedraw);
@@ -572,32 +606,95 @@ inline void stepAncsClient() {
 }
 
 inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
-  // Keep 160 MHz for rock-solid BLE + USB-CDC + SPI timing (Wi-Fi is OFF so current is still very low!)
-  setCpuFrequencyMhz(160);
+  // Power-save: shut down Wi-Fi baseband completely & drop ESP32-S3 to 80 MHz (~45% less MCU power!)
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  esp_wifi_stop();
+  setCpuFrequencyMhz(80);
+  Serial.println("[PocketBLE] Power-save active: Wi-Fi OFF + CPU 80 MHz");
+
   startPocketBle();
+  MeshCoreRx::begin(); // Passive RX-only SX1262 listener (safe even without antenna)
+
+  lastActivityMs = millis();
+  privacyActive = false;
   needRedraw = true;
   forceFullRedraw = true;
 
   uint32_t lastPClickMs = 0;
   uint32_t lastHbMs = 0;
+  uint32_t lastBatCheckMs = 0;
+  uint8_t lowBatHits = 0;
 
   while (true) {
     esp_task_wdt_reset();
 
-    if (millis() - lastHbMs >= 5000) {
+    // Relax BLE connection interval once ANCS is ready (50-100ms, latency=2 -> huge BLE power savings)
+    if (bleConnected && ancsReady && !connParamsRelaxed && activeConnHandle != 0xFFFF) {
+      NimBLEServer* srv = NimBLEDevice::getServer();
+      if (srv) {
+        srv->updateConnParams(activeConnHandle, 40, 80, 2, 600);
+        connParamsRelaxed = true;
+        Serial.println("[PocketBLE] Relaxed BLE conn params (50-100ms, latency=2)");
+      }
+    }
+
+    // Periodic heartbeat (every 30s to save UART/CPU cycles)
+    if (millis() - lastHbMs >= 30000) {
       lastHbMs = millis();
       int rssi = (pClient && pClient->isConnected()) ? pClient->getRssi() : 0;
       int mitm = (pClient && pClient->isConnected()) ? (pClient->getConnInfo().isAuthenticated() ? 1 : 0) : 0;
-      Serial.printf("[HB] conn=%d enc=%d mitm=%d ancs=%d ns=%lu ds=%lu hist=%d rssi=%d\n",
+      Serial.printf("[HB] 80MHz conn=%d enc=%d mitm=%d ancs=%d ns=%lu ds=%lu hist=%d rssi=%d mc_pkts=%lu\n",
                     bleConnected ? 1 : 0, authReady ? 1 : 0, mitm, ancsReady ? 1 : 0,
                     (unsigned long)ancsNsRxCount, (unsigned long)ancsDsRxCount,
-                    histCount, rssi);
+                    histCount, rssi, (unsigned long)MeshCoreRx::getTotalPkts());
+    }
+
+    // Low-battery protection guard every 60s (<3420mV twice -> deep sleep to protect LiPo)
+    if (millis() - lastBatCheckMs >= 60000) {
+      lastBatCheckMs = millis();
+      int mv = readBatteryMv();
+      if (mv > 2500 && mv < 3420) {
+        lowBatHits++;
+        if (lowBatHits >= 2) {
+          Serial.printf("[PocketBLE] Low battery (%d mV) -> deep sleep 3600s\n", mv);
+          MeshCoreRx::stop();
+          fbClear(frameBuf, false);
+          fbFillRect(frameBuf, 0, 0, FB_W, 22, true);
+          fbDrawText(frameBuf, 6, 3, FB_W - 6, "E290 低电休眠保护", true);
+          fbDrawText(frameBuf, 6, 42, FB_W - 6, "电量过低，已进入深睡保护电池", false);
+          fbDrawText(frameBuf, 6, 68, FB_W - 6, "充电后按 C/P 键即可唤醒", false);
+          renderFrameBuffer(true);
+          goDeepSleep(3600);
+        }
+      } else {
+        lowBatHits = 0;
+      }
+    }
+
+    // Auto Privacy Shield: hide private notifications after N idle minutes
+    if (privacyMin > 0 && !privacyActive && !offlineAlbumPinned && histCount > 0) {
+      if (millis() - lastActivityMs >= (uint32_t)privacyMin * 60000UL) {
+        privacyActive = true;
+        needRedraw = true;
+        forceFullRedraw = true;
+        Serial.printf("[PocketBLE] Privacy shield activated after %u min idle\n", (unsigned)privacyMin);
+      }
     }
 
     if (requestSwitchWifi) {
+      MeshCoreRx::stop();
       savePocketMode(false);
       delay(150);
       ESP.restart();
+    }
+
+    // Poll on-board SX1262 MeshCore passive RX (works 100% off-grid without phone/Mac!)
+    MeshCoreRx::RxMessage mcMsg;
+    if (MeshCoreRx::poll(mcMsg)) {
+      String appLbl = "MC·" + mcMsg.channel;
+      String titleLbl = mcMsg.sender + " (" + String(mcMsg.snr, 1) + "dB)";
+      pushMessageMain(appLbl, titleLbl, mcMsg.text);
     }
 
     if (hasIncomingMsg) {
@@ -611,6 +708,8 @@ inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
 
     if (customFrameReady) {
       customFrameReady = false;
+      lastActivityMs = millis();
+      privacyActive = false;
       memcpy(frameBuf, gattFrameBuf, sizeof(gattFrameBuf));
       if (customFrameSaveSlot >= 0) {
         albumSave(customFrameSaveSlot, frameBuf, "BLE Push");
@@ -635,6 +734,7 @@ inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
       uint32_t held = millis() - t0;
       if (held >= 1800) {
         Serial.println("[PocketBLE] Hold C -> switching back to Desk Wi-Fi Mode!");
+        MeshCoreRx::stop();
         savePocketMode(false);
         while (digitalRead(pinUserBtn) == LOW) {
           esp_task_wdt_reset();
@@ -643,7 +743,12 @@ inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
         delay(150);
         ESP.restart();
       } else if (held >= 40) {
-        if (offlineAlbumPinned) {
+        lastActivityMs = millis();
+        if (privacyActive) {
+          privacyActive = false;
+          needRedraw = true;
+          forceFullRedraw = true;
+        } else if (offlineAlbumPinned) {
           offlineAlbumPinned = false;
           needRedraw = true;
           forceFullRedraw = true;
@@ -667,19 +772,26 @@ inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
         delay(20);
       }
       uint32_t held = millis() - t0;
+      lastActivityMs = millis();
       if (held >= 900 && albumCount() > 0) {
+        privacyActive = false;
         albumShowNext();
       } else if (held >= 40) {
         uint32_t now = millis();
         if (now - lastPClickMs < 550) {
           lastPClickMs = 0;
           saveFilterPref(!filterAiOnly);
+          privacyActive = false;
           offlineAlbumPinned = false;
           needRedraw = true;
           forceFullRedraw = true;
         } else {
           lastPClickMs = now;
-          if (offlineAlbumPinned && albumCount() > 0) {
+          if (privacyActive) {
+            privacyActive = false;
+            needRedraw = true;
+            forceFullRedraw = true;
+          } else if (offlineAlbumPinned && albumCount() > 0) {
             albumShowNext();
           } else if (viewTotalPages > 1) {
             viewPage = (viewPage + 1) % viewTotalPages;
@@ -690,7 +802,7 @@ inline void runPocketModeLoop(uint8_t pinUserBtn, uint8_t pinPrgBtn) {
       }
     }
 
-    delay(15);
+    delay(30);
   }
 }
 

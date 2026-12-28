@@ -39,6 +39,12 @@ from typing import Any, Optional
 import serial
 from serial.tools import list_ports
 
+try:
+    from lora_ai_agent import get_active_ai_backend, handle_lora_command
+except Exception:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lora_ai_agent import get_active_ai_backend, handle_lora_command
+
 
 SKIP_KEYWORDS = ("bluetooth", "debug-console", "wlan", "airpods", "iphone", "beats")
 
@@ -196,6 +202,8 @@ class BridgeManager:
             "detail": "热插拔待机中",
             "rx_count": 0,
             "tx_count": 0,
+            "ai_backend": get_active_ai_backend(),
+            "ai_count": 0,
             "updated_at": datetime.now().strftime("%H:%M:%S"),
         }
 
@@ -241,6 +249,36 @@ class BridgeManager:
             self.status["tx_count"] = int(self.status.get("tx_count", 0)) + 1
             self.status["updated_at"] = datetime.now().strftime("%H:%M:%S")
 
+    def bump_ai(self) -> None:
+        with self._lock:
+            self.status["ai_count"] = int(self.status.get("ai_count", 0)) + 1
+            self.status["ai_backend"] = get_active_ai_backend()
+            self.status["updated_at"] = datetime.now().strftime("%H:%M:%S")
+
+    def dispatch_ai_reply(self, text: str, sender: str, snr: str, self_node: str, send_chunk_fn) -> None:
+        def _worker():
+            try:
+                chunks = handle_lora_command(
+                    text=text,
+                    sender=sender,
+                    snr=snr,
+                    server_url=self.server_url,
+                    self_node=self_node,
+                )
+                if not chunks:
+                    return
+                self.bump_ai()
+                print(f"[AutoBridge/AI] Triggered by {sender}: {text!r} -> {len(chunks)} chunk(s)", flush=True)
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0:
+                        time.sleep(2.0)
+                    send_chunk_fn(chunk)
+                    self.bump_tx()
+            except Exception as exc:
+                print(f"[AutoBridge/AI] Reply worker error: {exc}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def get_health(self) -> dict[str, Any]:
         with self._lock:
             return dict(self.status)
@@ -284,6 +322,17 @@ class BridgeManager:
                 lbl = ch_label if ch_idx == 0 else f"CH{ch_idx}"
                 self.bump_rx()
                 post_to_e290(self.server_url, sender, lbl, text, snr_str)
+                if iface is not None:
+                    self.dispatch_ai_reply(
+                        text=text,
+                        sender=sender,
+                        snr=snr_str,
+                        self_node=node_name,
+                        send_chunk_fn=lambda chunk, _ch=ch_idx, _lbl=lbl: (
+                            iface.sendText(chunk, channelIndex=_ch),
+                            post_to_e290(self.server_url, "LoRa-AI", _lbl, chunk, "AI"),
+                        ),
+                    )
             except Exception as exc:
                 print(f"[AutoBridge/Meshtastic] RX parse error: {exc}", file=sys.stderr, flush=True)
 
@@ -354,6 +403,8 @@ class BridgeManager:
         mc = None
         seen_msgs: set[tuple] = set()
         contacts_by_prefix: dict[str, str] = {}
+        contacts_obj_by_prefix: dict[str, dict] = {}
+        node_name = "WhisperOS"
 
         def _handle_payload(payload: dict, is_channel: bool) -> None:
             if not isinstance(payload, dict):
@@ -372,6 +423,8 @@ class BridgeManager:
             snr = payload.get("SNR") or payload.get("snr")
             snr_str = f"{float(snr):+.1f} dB" if isinstance(snr, (int, float)) else ""
 
+            ch_idx = self.meshcore_ch_idx
+            dm_pref = ""
             if is_channel:
                 ch_idx = int(payload.get("channel_idx", 0))
                 sender = str(payload.get("sender_name") or "").strip()
@@ -383,8 +436,8 @@ class BridgeManager:
                     sender = "MeshCore"
                 ch_name = self.meshcore_ch_label if ch_idx == self.meshcore_ch_idx else f"CH{ch_idx}"
             else:
-                pref = str(payload.get("pubkey_prefix") or "")
-                sender = contacts_by_prefix.get(pref) or (pref[:8] if pref else "DM")
+                dm_pref = str(payload.get("pubkey_prefix") or "")
+                sender = contacts_by_prefix.get(dm_pref) or (dm_pref[:8] if dm_pref else "DM")
                 ch_name = "DM"
 
             self.bump_rx()
@@ -393,6 +446,24 @@ class BridgeManager:
                 args=(self.server_url, sender, ch_name, text, snr_str),
                 daemon=True,
             ).start()
+
+            if mc is not None:
+                def _send_mc_chunk(chunk: str, _is_ch=is_channel, _ch=ch_idx, _pref=dm_pref, _lbl=ch_name):
+                    if _is_ch or not _pref:
+                        fut = asyncio.run_coroutine_threadsafe(mc.commands.send_chan_msg(_ch, chunk), loop)
+                    else:
+                        dst = contacts_obj_by_prefix.get(_pref) or _pref
+                        fut = asyncio.run_coroutine_threadsafe(mc.commands.send_msg(dst, chunk), loop)
+                    fut.result(timeout=8)
+                    post_to_e290(self.server_url, "LoRa-AI", _lbl, chunk, "AI")
+
+                self.dispatch_ai_reply(
+                    text=text,
+                    sender=sender,
+                    snr=snr_str,
+                    self_node=node_name,
+                    send_chunk_fn=_send_mc_chunk,
+                )
 
         try:
             print(f"[AutoBridge] Connecting MeshCore/WhisperOS on {port}...", flush=True)
@@ -414,8 +485,11 @@ class BridgeManager:
                 if ct and isinstance(ct.payload, dict):
                     for k, v in ct.payload.items():
                         nm = str(v.get("adv_name") or "").strip()
+                        pref12 = str(k)[:12]
                         if nm:
-                            contacts_by_prefix[str(k)[:12]] = nm
+                            contacts_by_prefix[pref12] = nm
+                        if isinstance(v, dict):
+                            contacts_obj_by_prefix[pref12] = v
             except Exception:
                 pass
 
@@ -493,6 +567,25 @@ def start_http_server(manager: BridgeManager, listen_port: int) -> ThreadingHTTP
             self._json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self):
+            if self.path == "/ai":
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                    text = str(body.get("text") or "").strip()
+                    sender = str(body.get("sender") or "HTTP-Test").strip()
+                except Exception as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                chunks = handle_lora_command(
+                    text=text,
+                    sender=sender,
+                    snr="LOCAL",
+                    server_url=manager.server_url,
+                    skip_dedup=True,
+                )
+                self._json(200, {"ok": True, "backend": get_active_ai_backend(), "chunks": chunks})
+                return
             if self.path != "/send":
                 self._json(404, {"ok": False, "error": "Not found"})
                 return

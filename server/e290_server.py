@@ -625,6 +625,37 @@ HTML_UI = """<!doctype html>
           💻 Mac 锁屏自动切 #0 离开铭牌，解锁秒恢复（最准，适配 Apple Watch 自动解锁）
         </label>
       </div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:12px 0" />
+      <h3 style="margin:0 0 6px;font-size:14px">🛡️ 随身模式隐私遮罩（v3.1+）</h3>
+      <div class="row">
+        <span style="font-size:12px;color:var(--muted)">无操作自动隐藏通知（分钟，0=关闭）</span>
+        <input id="pkt_priv_min" type="number" min="0" max="120" value="10" style="width:68px" />
+        <label style="margin:0;display:flex;align-items:center;gap:5px;font-size:12px;color:var(--fg)">
+          <input type="checkbox" id="pkt_ai_only" style="width:15px;height:15px;margin:0" /> 仅AI/微信/短信
+        </label>
+        <button class="sec" style="margin:0" onclick="savePocketCfg()">保存</button>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:12px 0" />
+      <h3 style="margin:0 0 6px;font-size:14px">📡 机身 SX1262 直收 MeshCore 监听（纯接收·免电脑·不烧功放）</h3>
+      <div id="lora_rx_status" style="font-size:12px;color:var(--muted);margin-bottom:6px">加载中…</div>
+      <div class="row">
+        <label style="margin:0;display:flex;align-items:center;gap:5px;font-size:12px;color:var(--fg)">
+          <input type="checkbox" id="mc_rx_on" style="width:16px;height:16px;margin:0" /> 开启监听
+        </label>
+        <span style="font-size:12px;color:var(--muted)">频点MHz</span>
+        <input id="mc_rx_freq" type="number" step="0.001" value="495.200" style="width:86px" />
+        <span style="font-size:12px;color:var(--muted)">BW</span>
+        <input id="mc_rx_bw" type="number" step="0.1" value="125.0" style="width:66px" />
+        <span style="font-size:12px;color:var(--muted)">SF</span>
+        <input id="mc_rx_sf" type="number" min="5" max="12" value="9" style="width:52px" />
+        <span style="font-size:12px;color:var(--muted)">CR</span>
+        <input id="mc_rx_cr" type="number" min="5" max="8" value="5" style="width:48px" />
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input id="mc_rx_ch" placeholder="可选附加频道（如 #xa 或私有频道名）" style="flex:1" />
+        <input id="mc_rx_psk" placeholder="可选16B Base64私钥（#频道留空自动派生）" style="flex:1" />
+        <button style="margin:0" onclick="saveLoraRx()">保存并重载</button>
+      </div>
     </div>
   </div>
 </div>
@@ -901,6 +932,57 @@ async function refreshAlbumAndBle(){
       if(!document.getElementById('ble_slot').matches(':focus')) document.getElementById('ble_slot').value = b.away_slot ?? 0;
     }
   } catch(e){}
+  try {
+    const r = await fetch('/api/pocket/config');
+    const pk = await r.json();
+    if(typeof pk.privacy_min === 'number'){
+      if(!document.getElementById('pkt_priv_min').matches(':focus')) document.getElementById('pkt_priv_min').value = pk.privacy_min;
+      document.getElementById('pkt_ai_only').checked = !!pk.ai_only;
+    }
+  } catch(e){}
+  try {
+    const r = await fetch('/api/lora_rx/config');
+    const lr = await r.json();
+    const st = document.getElementById('lora_rx_status');
+    if(typeof lr.enabled === 'boolean'){
+      document.getElementById('mc_rx_on').checked = lr.enabled;
+      if(!document.getElementById('mc_rx_freq').matches(':focus')) document.getElementById('mc_rx_freq').value = lr.freq ?? 495.2;
+      if(!document.getElementById('mc_rx_bw').matches(':focus')) document.getElementById('mc_rx_bw').value = lr.bw ?? 125.0;
+      if(!document.getElementById('mc_rx_sf').matches(':focus')) document.getElementById('mc_rx_sf').value = lr.sf ?? 9;
+      if(!document.getElementById('mc_rx_cr').matches(':focus')) document.getElementById('mc_rx_cr').value = lr.cr ?? 5;
+      if(!document.getElementById('mc_rx_ch').matches(':focus')) document.getElementById('mc_rx_ch').value = lr.custom_channel || '';
+      st.textContent = (lr.active ? `🟢 SX1262 监听中 · ${lr.freq} MHz · BW${lr.bw} · SF${lr.sf} · 收包:${lr.rx_pkts} (消息:${lr.rx_msgs} 广播:${lr.rx_advs}) · SNR:${lr.last_snr} dB`
+                                  : `⚪ 未启用/休眠 (rc=${lr.init_code ?? 0}) · 支持 Public + 可选私密/#频道`);
+    } else if(st){
+      st.textContent = '需要升级 E290 到 v3.1.0+';
+    }
+  } catch(e){}
+}
+
+async function savePocketCfg(){
+  const payload = {
+    privacy_min: parseInt(document.getElementById('pkt_priv_min').value || '10', 10),
+    ai_only: document.getElementById('pkt_ai_only').checked,
+  };
+  const r = await fetch('/api/pocket/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  if(r.ok){ showToast('随身模式隐私遮罩配置已保存'); refreshAlbumAndBle(); }
+  else { alert('保存失败，请确认 E290 在线且为 v3.1.0+'); }
+}
+
+async function saveLoraRx(){
+  const payload = {
+    enabled: document.getElementById('mc_rx_on').checked,
+    freq: parseFloat(document.getElementById('mc_rx_freq').value || '495.2'),
+    bw: parseFloat(document.getElementById('mc_rx_bw').value || '125.0'),
+    sf: parseInt(document.getElementById('mc_rx_sf').value || '9', 10),
+    cr: parseInt(document.getElementById('mc_rx_cr').value || '5', 10),
+    custom_channel: document.getElementById('mc_rx_ch').value.trim(),
+    custom_psk: document.getElementById('mc_rx_psk').value.trim(),
+  };
+  const r = await fetch('/api/lora_rx/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const j = await r.json().catch(()=>({}));
+  if(r.ok && j.ok){ showToast('SX1262 MeshCore 监听配置已生效！'); refreshAlbumAndBle(); }
+  else { alert('保存失败: ' + (j.error || ('init_code=' + j.init_code))); }
 }
 
 async function saveToAlbum(){
@@ -964,9 +1046,18 @@ setInterval(()=>{ refreshAll(); refreshAlbumAndBle(); }, 12000);
 
 
 class E290Handler(BaseHTTPRequestHandler):
+    _QUIET_POLL_PREFIXES = (
+        "/api/status", "/preview.png", "/api/album", "/api/device_info",
+        "/api/bridge_status", "/api/ble/config", "/api/lora_rx/config", "/api/pocket/config",
+    )
+
     def log_message(self, fmt: str, *args: Any) -> None:
+        msg = fmt % args
+        # Suppress repetitive 200-OK dashboard polling lines so server.err.log stays compact
+        if " 200 " in msg and any(p in msg for p in self._QUIET_POLL_PREFIXES):
+            return
         ts = datetime.now().strftime("%H:%M:%S")
-        sys.stderr.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
+        sys.stderr.write(f"[{ts}] {self.address_string()} {msg}\n")
 
     def _send(self, code: int, body: bytes, ctype: str, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(code)
@@ -1024,7 +1115,7 @@ class E290Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"online": False, "ip": ip}).encode(), "application/json")
             return
 
-        if path in ("/api/album", "/api/ble/config", "/api/ble/scan"):
+        if path in ("/api/album", "/api/ble/config", "/api/ble/scan", "/api/lora_rx/config", "/api/pocket/config"):
             ip = STATE.get("e290", {}).get("ip")
             if not ip:
                 self._send(200, json.dumps({"ok": False, "error": "E290 IP unknown", "slots": [], "devices": []}).encode(), "application/json")
@@ -1373,6 +1464,33 @@ class E290Handler(BaseHTTPRequestHandler):
                 qstr = urllib.parse.urlencode({"idx": str(int(body.get("idx", -1)))})
                 req = urllib.request.Request(f"http://{ip}{parsed.path}?{qstr}", data=b"", method="POST")
                 with urllib.request.urlopen(req, timeout=4) as resp:
+                    res = resp.read()
+                self._send(200, res, "application/json")
+            except Exception as exc:
+                self._send(502, json.dumps({"ok": False, "error": str(exc)}).encode(), "application/json")
+            return
+
+        if parsed.path in ("/api/lora_rx/config", "/api/pocket/config"):
+            ip = STATE.get("e290", {}).get("ip")
+            if not ip:
+                self._send(400, json.dumps({"ok": False, "error": "E290 IP unknown"}).encode(), "application/json")
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                fields = {}
+                for k, v in body.items():
+                    if isinstance(v, bool):
+                        fields[k] = "1" if v else "0"
+                    elif v is not None:
+                        fields[k] = str(v)
+                form = urllib.parse.urlencode(fields).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://{ip}{parsed.path}",
+                    data=form,
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
                     res = resp.read()
                 self._send(200, res, "application/json")
             except Exception as exc:

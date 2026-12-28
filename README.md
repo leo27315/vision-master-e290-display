@@ -15,15 +15,18 @@ Turn your **Heltec Vision Master E290** (ESP32-S3 + 2.9" 296×128 E-Ink) into an
 
 ---
 
-## Why This Project? (`v3.0`)
+## Why This Project? (`v3.1`)
 
 Have a **Heltec Vision Master E290** sitting on your desk from Meshtastic / MeshCore experiments? Give it a second life — **both on your desk AND in your pocket**:
 
-- **Pocket Phone AI Companion Mode (`v3.0`, iPhone BLE ANCS + On-Device Chinese Font + BLE GATT)**:
-  - **Zero-Computer Portable Mode**: Automatically turns Wi-Fi OFF when away from home/office (or switch in 1 click from Web Studio) and runs low-power **NimBLE 2.x**!
-  - **Native Apple ANCS (`E290-Pocket`)**: Pair once in iPhone **Settings → Bluetooth** (enable *Share System Notifications*). Trigger an iPhone Shortcut (via Siri / Action Button / Back Tap) to ask **Gemini / Grok / ChatGPT** or copy any reply — the answer pops onto your pocket E290 in **0.5s**, even with your phone locked!
-  - **Built-in 16×16 CJK + ASCII Bitmap Font (3,865+ chars in Flash)**: Renders crisp Chinese & English natively on-device with zero companion server, auto-paginates long replies (**short-press `P`** to flip pages, **short-press `C`** to browse last 5 messages, **double-press `P`** to toggle *All* vs *AI/Social* filter, **hold `C` >1.8s** to return to Desk Wi-Fi Mode).
-  - **Mobile Web BLE GATT Push ([Open Pocket Pusher](https://leo27315.github.io/vision-master-e290-display/pocket.html))**: Push unlimited-length text, photos, or QR codes directly over Bluetooth from Android Chrome or iOS Bluefy — and save straight into the 16-slot offline Flash Album!
+- **On-Board SX1262 Passive MeshCore RX-Only Receiver (`v3.1`, Zero-Computer Off-Grid LoRa)**:
+  - Wakes up E290's built-in **SX1262 LoRa radio** on its isolated `FSPI` bus in **100% passive RX-only mode** (zero transmit calls -> completely safe even with no antenna attached!).
+  - Natively verifies and decrypts **MeshCore `GRP_TXT`** packets (HMAC-SHA256 + AES-128-ECB) for the standard `#Public` channel plus an optional `#hashtag` or custom 16-byte Base64 channel configured in Web Studio — works in **both Desk & Pocket modes**, even when your Mac, Wi-Fi, and phone are completely off!
+- **Pocket Phone AI Companion Mode (`v3.1` Power-Save + Privacy Shield + iPhone BLE ANCS)**:
+  - **Ultra-Low-Power 80 MHz Standby**: Automatically powers down Wi-Fi baseband (`esp_wifi_stop()`), drops ESP32-S3 to **80 MHz**, relaxes BLE connection intervals once ANCS is ready, and protects the battery with `<3.42V` deep-sleep guard (~2–3× longer pocket battery life).
+  - **Auto Privacy Shield & 10-Message History**: Automatically hides sensitive notifications behind a clean standby shield after *N* idle minutes (configurable in Web Studio, default 10 min; tap `C` to reveal), expands history to **10 messages** with relative age stamps and page progress bar.
+  - **Native Apple ANCS (`E290-Pocket`) + 3,865-Char Built-in CJK Font + BLE GATT**: Pair once in iPhone **Settings → Bluetooth** (*Share System Notifications*) and ask **Gemini / Grok / ChatGPT** via Shortcuts — answers pop onto your pocket E290 in **0.5s**, or push unlimited text/photos/QRs via [Open Pocket Pusher](https://leo27315.github.io/vision-master-e290-display/pocket.html).
+- **Off-Grid LoRa AI & Utility Responder (`v3.1`, `integrations/lora_ai_agent.py`)**: Send `@ai <question>`, `@wx [city]`, `@cal`, `@todo`, `@ping`, or `@e290 <msg>` from any **T-Deck Pro / MeshCore / Meshtastic** handheld to your bridged computer — automatically replies in LoRa-safe byte chunks using **100%-offline local Ollama** (or optional OpenAI/Gemini API in `data/lora_ai_config.json`)!
 
 - **Hot-Plug Dual-Protocol LoRa Auto-Bridge & Multi-Message Chat Stream (`v2.3`)**: Run `integrations/lora-auto-bridge.py` as a resident background daemon — automatically detects & bridges both **Meshtastic** and **MeshCore / WhisperOS** USB nodes within 3 seconds on hot-plug (safely ignoring standalone-UI boards or busy WebSerial ports), renders the **latest 3 messages as a chronological E-Ink chat stream**, displays a live USB status light in Web Studio, and lets you choose between **Stay-Resident** or **Auto-Return** (`30s–5m`) pop-ups.
 - **On-Device 16-Slot Offline Flash Album (`LittleFS`, `v2.2`)**: Store up to **16 full 296×128 frames** (QR codes, photos, parking/camping cards, away badges) permanently in E290's built-in Flash. Flip through them **anywhere with zero Wi-Fi** by pressing `P` (or long-press `P` anytime!).

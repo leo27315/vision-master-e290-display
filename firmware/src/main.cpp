@@ -14,9 +14,10 @@
 #include <mbedtls/base64.h>
 #include <driver/rtc_io.h>
 #include <heltec-eink-modules.h>
+#include "meshcore_rx.h"
 #include "ble_pocket.h"
 
-#define FW_VERSION "3.0.0"
+#define FW_VERSION "3.1.0"
 
 static constexpr uint32_t WDT_TIMEOUT_SEC = 60;      // Hardware watchdog auto-reset on any hang
 static constexpr uint8_t  FULL_REFRESH_EVERY = 4;    // Clean full refresh every N fast partial updates
@@ -57,6 +58,7 @@ RTC_DATA_ATTR uint8_t failCount = 0;
 RTC_DATA_ATTR int8_t rtcAlbumIdx = -1;
 
 bool fsReady = false;
+uint16_t albumSlotMask = 0;  // Bitmask of populated album slots (avoids LittleFS VFS open-error spam)
 bool offlineAlbumPinned = false;
 bool bleInited = false;
 bool bleIsAway = false;
@@ -245,9 +247,8 @@ void renderFrameBuffer(bool forceFull = false) {
   displayHasBaseFrame = true;
   totalRefreshCount++;
 
-  // Only cut VExt in deep-sleep mode; in Always-On mode EPD stays in low-power controller sleep
-  // while preserving differential RAM for flicker-free ~0.5s partial updates!
-  if (!cfg.stayAwake) {
+  // Only cut VExt in deep-sleep mode when SX1262 LoRa RX is not active
+  if (!cfg.stayAwake && !MeshCoreRx::isActive()) {
     Platform::VExtOff();
     displayHasBaseFrame = false;
     hasPrevFrame = false;
@@ -260,11 +261,31 @@ void renderFrameBuffer(bool forceFull = false) {
 
 void albumInit() {
   fsReady = LittleFS.begin(true);
+  albumSlotMask = 0;
   if (fsReady) {
     if (!LittleFS.exists("/album")) {
       LittleFS.mkdir("/album");
     }
-    Serial.println("[E290] LittleFS Offline Album mounted.");
+    // Scan directory once to populate bitmask without triggering VFS open() errors on missing slots
+    File dir = LittleFS.open("/album");
+    if (dir && dir.isDirectory()) {
+      File entry = dir.openNextFile();
+      while (entry) {
+        String nm = String(entry.name());
+        int slash = nm.lastIndexOf('/');
+        if (slash >= 0) nm = nm.substring(slash + 1);
+        if (nm.endsWith(".bin")) {
+          int idx = nm.substring(0, nm.length() - 4).toInt();
+          if (idx >= 0 && idx < ALBUM_MAX_SLOTS && entry.size() == FRAME_SIZE) {
+            albumSlotMask |= (uint16_t)(1U << idx);
+          }
+        }
+        entry = dir.openNextFile();
+      }
+      dir.close();
+    }
+    Serial.printf("[E290] LittleFS Offline Album mounted (slots=%d, mask=0x%04X).\n",
+                  __builtin_popcount((unsigned)albumSlotMask), albumSlotMask);
   } else {
     Serial.println("[E290] LittleFS mount failed!");
   }
@@ -274,16 +295,12 @@ String albumBinPath(int idx) { return "/album/" + String(idx) + ".bin"; }
 String albumTxtPath(int idx) { return "/album/" + String(idx) + ".txt"; }
 
 bool albumExists(int idx) {
-  return fsReady && idx >= 0 && idx < ALBUM_MAX_SLOTS && LittleFS.exists(albumBinPath(idx));
+  return fsReady && idx >= 0 && idx < ALBUM_MAX_SLOTS && ((albumSlotMask & (1U << idx)) != 0);
 }
 
 int albumCount() {
   if (!fsReady) return 0;
-  int cnt = 0;
-  for (int i = 0; i < ALBUM_MAX_SLOTS; i++) {
-    if (LittleFS.exists(albumBinPath(i))) cnt++;
-  }
-  return cnt;
+  return __builtin_popcount((unsigned)albumSlotMask);
 }
 
 String albumGetTitle(int idx) {
@@ -301,7 +318,7 @@ int albumSave(int idx, const uint8_t* data, const String& title) {
   if (idx < 0 || idx >= ALBUM_MAX_SLOTS) {
     idx = -1;
     for (int i = 0; i < ALBUM_MAX_SLOTS; i++) {
-      if (!LittleFS.exists(albumBinPath(i))) {
+      if (!albumExists(i)) {
         idx = i;
         break;
       }
@@ -313,6 +330,7 @@ int albumSave(int idx, const uint8_t* data, const String& title) {
   size_t written = f.write(data, FRAME_SIZE);
   f.close();
   if (written != FRAME_SIZE) return -1;
+  albumSlotMask |= (uint16_t)(1U << idx);
 
   File tf = LittleFS.open(albumTxtPath(idx), "w");
   if (tf) {
@@ -332,6 +350,7 @@ bool albumDelete(int idx) {
   if (!fsReady || idx < 0 || idx >= ALBUM_MAX_SLOTS) return false;
   bool ok = LittleFS.remove(albumBinPath(idx));
   LittleFS.remove(albumTxtPath(idx));
+  albumSlotMask &= (uint16_t)(~(1U << idx));
   if (rtcAlbumIdx == idx) rtcAlbumIdx = -1;
   return ok;
 }
@@ -798,10 +817,76 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
     ESP.restart();
   });
 
+  // Pocket Mode Preferences (Privacy Shield auto-hide minutes & AI-only filter)
+  server.on("/api/pocket/config", HTTP_GET, []() {
+    PocketBle::loadFilterPref();
+    String json = "{";
+    json += "\"privacy_min\":" + String(PocketBle::getPrivacyMin()) + ",";
+    json += "\"ai_only\":" + String(PocketBle::getFilterAiOnly() ? "true" : "false");
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/api/pocket/config", HTTP_POST, []() {
+    PocketBle::loadFilterPref();
+    if (server.hasArg("privacy_min")) {
+      int pm = constrain(server.arg("privacy_min").toInt(), 0, 120);
+      PocketBle::savePrivacyMin((uint16_t)pm);
+    }
+    if (server.hasArg("ai_only")) {
+      bool ao = (server.arg("ai_only") == "1" || server.arg("ai_only") == "true");
+      PocketBle::saveFilterPref(ao);
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  // On-Board SX1262 Passive MeshCore RX-Only Configuration API
+  server.on("/api/lora_rx/config", HTTP_GET, []() {
+    const auto& rc = MeshCoreRx::getConfig();
+    String chEsc = rc.customChannel;
+    chEsc.replace("\"", "'");
+    String json = "{";
+    json += "\"enabled\":" + String(rc.enabled ? "true" : "false") + ",";
+    json += "\"active\":" + String(MeshCoreRx::isActive() ? "true" : "false") + ",";
+    json += "\"init_code\":" + String(MeshCoreRx::getInitCode()) + ",";
+    json += "\"freq\":" + String(rc.freqMhz, 3) + ",";
+    json += "\"bw\":" + String(rc.bwKhz, 1) + ",";
+    json += "\"sf\":" + String(rc.sf) + ",";
+    json += "\"cr\":" + String(rc.cr) + ",";
+    json += "\"custom_channel\":\"" + chEsc + "\",";
+    json += "\"has_custom_psk\":" + String(rc.customPskB64.isEmpty() ? "false" : "true") + ",";
+    json += "\"rx_pkts\":" + String((unsigned long)MeshCoreRx::getTotalPkts()) + ",";
+    json += "\"rx_advs\":" + String((unsigned long)MeshCoreRx::getAdvPkts()) + ",";
+    json += "\"rx_msgs\":" + String((unsigned long)MeshCoreRx::getMsgPkts()) + ",";
+    json += "\"last_rssi\":" + String(MeshCoreRx::getLastRssi(), 1) + ",";
+    json += "\"last_snr\":" + String(MeshCoreRx::getLastSnr(), 1);
+    json += "}";
+    server.send(200, "application/json; charset=utf-8", json);
+  });
+
+  server.on("/api/lora_rx/config", HTTP_POST, []() {
+    const auto& cur = MeshCoreRx::getConfig();
+    bool en    = server.hasArg("enabled") ? (server.arg("enabled") == "1" || server.arg("enabled") == "true") : cur.enabled;
+    float freq = server.hasArg("freq") ? server.arg("freq").toFloat() : cur.freqMhz;
+    float bw   = server.hasArg("bw") ? server.arg("bw").toFloat() : cur.bwKhz;
+    uint8_t sf = server.hasArg("sf") ? (uint8_t)server.arg("sf").toInt() : cur.sf;
+    uint8_t cr = server.hasArg("cr") ? (uint8_t)server.arg("cr").toInt() : cur.cr;
+    String ch  = server.hasArg("custom_channel") ? server.arg("custom_channel") : cur.customChannel;
+    String psk = server.hasArg("custom_psk") ? server.arg("custom_psk") : cur.customPskB64;
+    ch.trim();
+    psk.trim();
+    MeshCoreRx::saveConfig(en, freq, bw, sf, cr, ch, psk);
+    bool ok = en ? MeshCoreRx::begin() : (MeshCoreRx::stop(), true);
+    server.send(200, "application/json", String("{\"ok\":") + (ok ? "true" : "false") +
+                ",\"active\":" + (MeshCoreRx::isActive() ? "true" : "false") +
+                ",\"init_code\":" + String(MeshCoreRx::getInitCode()) + "}");
+  });
+
   // Device status / telemetry JSON API
   server.on("/api/info", HTTP_GET, []() {
     int mv = readBatteryMv();
     int pct = mvToPercent(mv);
+    PocketBle::loadFilterPref();
     String json = "{";
     json += "\"fw\":\"" FW_VERSION "\",";
     json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
@@ -816,7 +901,13 @@ void registerWebRoutes(bool sleepAfterOfflineFrame) {
     json += "\"album_count\":" + String(albumCount()) + ",";
     json += "\"album_pinned\":" + String(offlineAlbumPinned ? "true" : "false") + ",";
     json += "\"ble_enabled\":" + String(cfg.bleEnabled ? "true" : "false") + ",";
-    json += "\"ble_away\":" + String(bleIsAway ? "true" : "false");
+    json += "\"ble_away\":" + String(bleIsAway ? "true" : "false") + ",";
+    json += "\"privacy_min\":" + String(PocketBle::getPrivacyMin()) + ",";
+    json += "\"lora_rx_active\":" + String(MeshCoreRx::isActive() ? "true" : "false") + ",";
+    json += "\"lora_rx_freq\":" + String(MeshCoreRx::getConfig().freqMhz, 3) + ",";
+    json += "\"lora_rx_pkts\":" + String((unsigned long)MeshCoreRx::getTotalPkts()) + ",";
+    json += "\"lora_rx_msgs\":" + String((unsigned long)MeshCoreRx::getMsgPkts()) + ",";
+    json += "\"lora_rx_snr\":" + String(MeshCoreRx::getLastSnr(), 1);
     json += "}";
     server.send(200, "application/json", json);
   });
@@ -1227,15 +1318,51 @@ void setup() {
   // Always-On Desktop Mode: stay connected, serve /push (<1s live updates), instant C/P buttons
   registerWebRoutes(false);
   server.begin();
+  // Also start on-board SX1262 Passive MeshCore RX-Only listener (works even if Mac is off!)
+  MeshCoreRx::begin();
   Serial.printf("[E290] Always-On Desktop Mode ACTIVE! Live push ready at http://%s/push\n",
                 WiFi.localIP().toString().c_str());
   lastPollMs = millis();
   lastWifiCheckMs = millis();
 }
 
+void forwardMeshCoreToServer(const MeshCoreRx::RxMessage& m) {
+  if (WiFi.status() != WL_CONNECTED || activeServerUrl.isEmpty()) return;
+  HTTPClient http;
+  String url = activeServerUrl + "/api/meshtastic";
+  http.setTimeout(2500);
+  if (!http.begin(url)) return;
+  http.addHeader("Content-Type", "application/json");
+  auto esc = [](String s) {
+    s.replace("\\", "\\\\");
+    s.replace("\"", "\\\"");
+    s.replace("\n", " ");
+    return s;
+  };
+  String body = "{\"sender\":\"" + esc(m.sender) +
+                "\",\"channel\":\"SX1262·" + esc(m.channel) +
+                "\",\"text\":\"" + esc(m.text) +
+                "\",\"snr\":\"" + String(m.snr, 1) + " dB\"}";
+  http.POST(body);
+  http.end();
+}
+
 void loop() {
   // Continuous event loop (no deep-sleep reboots!)
   esp_task_wdt_reset();
+
+  // Check on-board SX1262 MeshCore Passive RX-Only receiver
+  MeshCoreRx::RxMessage mcMsg;
+  if (MeshCoreRx::poll(mcMsg)) {
+    int pct = mvToPercent(readBatteryMv());
+    String appLbl = "LoRa·" + mcMsg.channel;
+    String titleLbl = mcMsg.sender + " (" + String(mcMsg.snr, 1) + "dB)";
+    fbRenderPocketMessage(frameBuf, appLbl.c_str(), titleLbl.c_str(), mcMsg.text.c_str(),
+                          0, 1, 1, pct, WiFi.status() == WL_CONNECTED, false, 0);
+    renderFrameBuffer(true);
+    lastPollMs = millis(); // Hold LoRa message on screen for a full poll cycle
+    forwardMeshCoreToServer(mcMsg);
+  }
 
   // Keep Wi-Fi healthy across router reboots
   if (WiFi.status() != WL_CONNECTED && millis() - lastWifiCheckMs >= 10000UL) {
